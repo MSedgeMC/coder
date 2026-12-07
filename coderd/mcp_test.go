@@ -4130,6 +4130,18 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 	t.Run("Saves", func(t *testing.T) {
 		t.Parallel()
 
+		// The member route names the account without the scope to read users.
+		_, withoutUserRead := dbgen.APIKey(t, db, database.APIKey{
+			UserID: owner.UserID,
+			Scopes: database.APIKeyScopes{
+				database.ApiKeyScopeMcpServerConfigRead,
+				database.ApiKeyScopeOrganizationRead,
+				database.ApiKeyScopeOrganizationMemberRead,
+				database.ApiKeyScopeUserUpdatePersonal,
+			},
+		})
+		withoutUserReadClient := codersdk.New(ownerClient.URL, codersdk.WithSessionToken(withoutUserRead))
+
 		for _, tc := range []struct {
 			name          string
 			starter       *codersdk.Client
@@ -4139,6 +4151,7 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 			{"OwnerForAnotherUser", ownerClient, accountClient, account.ID.String()},
 			{"UserAdminForAnotherUser", userAdminClient, accountClient, account.Username},
 			{"MemberForSelf", memberClient, memberClient, codersdk.Me},
+			{"KeyWithoutUserReadForAnotherUser", withoutUserReadClient, accountClient, account.Username},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
