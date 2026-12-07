@@ -26,7 +26,6 @@ import (
 	"github.com/coder/coder/v2/coderd/httpapi"
 	"github.com/coder/coder/v2/coderd/httpmw"
 	"github.com/coder/coder/v2/coderd/jwtutils"
-	"github.com/coder/coder/v2/coderd/rbac"
 	"github.com/coder/coder/v2/coderd/rbac/policy"
 	"github.com/coder/coder/v2/coderd/util/slice"
 	"github.com/coder/coder/v2/codersdk"
@@ -120,7 +119,8 @@ func (api *API) postUserExternalAuthConnect(rw http.ResponseWriter, r *http.Requ
 	config := httpmw.ExternalAuthParam(r)
 	user := httpmw.UserParam(r)
 
-	if !api.authorizeConnectionAccount(rw, r, user.ID) {
+	if !api.Authorize(r, policy.ActionUpdatePersonal, user) {
+		httpapi.Forbidden(rw)
 		return
 	}
 
@@ -206,7 +206,7 @@ func (api *API) deleteExternalAuthByID(w http.ResponseWriter, r *http.Request) {
 // @Router /api/v2/users/{user}/external-auth/{externalauth} [delete]
 func (api *API) deleteUserExternalAuth(w http.ResponseWriter, r *http.Request) {
 	user := httpmw.UserParam(r)
-	if !api.Authorize(r, policy.ActionUpdatePersonal, rbac.ResourceUserObject(user.ID)) {
+	if !api.Authorize(r, policy.ActionUpdatePersonal, user) {
 		httpapi.Forbidden(w)
 		return
 	}
@@ -283,7 +283,8 @@ func (api *API) postExternalAuthDeviceByID(rw http.ResponseWriter, r *http.Reque
 // @Router /api/v2/users/{user}/external-auth/{externalauth}/device [post]
 func (api *API) postUserExternalAuthDevice(rw http.ResponseWriter, r *http.Request) {
 	user := httpmw.UserParam(r)
-	if !api.authorizeConnectionAccount(rw, r, user.ID) {
+	if !api.Authorize(r, policy.ActionUpdatePersonal, user) {
+		httpapi.Forbidden(rw)
 		return
 	}
 	api.exchangeExternalAuthDevice(rw, r, user.ID)
