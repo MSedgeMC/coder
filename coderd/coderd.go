@@ -1606,7 +1606,6 @@ func New(options *Options) *API {
 				)
 				r.Delete("/", api.deleteExternalAuthByID)
 				r.Get("/", api.externalAuthByID)
-				r.Post("/", api.postExternalAuthByID)
 				r.Post("/device", api.postExternalAuthDeviceByID)
 				r.Get("/device", api.externalAuthDeviceByID)
 			})
@@ -1858,6 +1857,12 @@ func New(options *Options) *API {
 
 						r.Get("/gitsshkey", api.gitSSHKey)
 						r.Put("/gitsshkey", api.regenerateGitSSHKey)
+						r.Route("/external-auth/{externalauth}", func(r chi.Router) {
+							r.Use(httpmw.ExtractExternalAuthParam(options.ExternalAuthConfigs))
+							r.Post("/connect", api.postUserExternalAuthConnect)
+							r.Post("/device", api.postUserExternalAuthDevice)
+							r.Delete("/", api.deleteUserExternalAuth)
+						})
 						r.Route("/secrets", func(r chi.Router) {
 							r.Post("/", api.postUserSecret)
 							r.Post("/batch", api.postUserSecretsBatch)
