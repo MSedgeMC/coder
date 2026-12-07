@@ -11707,20 +11707,6 @@ Git clone makes use of this by parsing the URL from: 'Username for "https://gith
 |------------------------------------------|
 | `dynamic`, `manual`, `metadata_document` |
 
-## codersdk.MCPServerOAuth2ConnectRequest
-
-```json
-{
-  "user_id": "a169451c-8525-4352-b8ca-070dd449a1a5"
-}
-```
-
-### Properties
-
-| Name      | Type   | Required | Restrictions | Description |
-|-----------|--------|----------|--------------|-------------|
-| `user_id` | string | true     |              |             |
-
 ## codersdk.MCPServerOAuth2ConnectResponse
 
 ```json
