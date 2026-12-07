@@ -1287,7 +1287,8 @@ func (api *API) startMCPServerOAuth2Connect(rw http.ResponseWriter, r *http.Requ
 	}
 
 	// Do not start an authorization flow when its grant cannot be persisted.
-	if !api.authorizeConnectionAccount(rw, r, accountID) {
+	if !api.Authorize(r, policy.ActionUpdatePersonal, rbac.ResourceUserObject(accountID)) {
+		httpapi.Forbidden(rw)
 		return "", false
 	}
 
@@ -1489,7 +1490,8 @@ func (api *API) mcpServerOAuth2Callback(rw http.ResponseWriter, r *http.Request)
 
 	// Authorization codes are one-time credentials. Do not consume one when
 	// the resulting token cannot be persisted.
-	if !api.authorizeConnectionAccount(rw, r, flow.AccountID) {
+	if !api.Authorize(r, policy.ActionUpdatePersonal, rbac.ResourceUserObject(flow.AccountID)) {
+		httpapi.Forbidden(rw)
 		return
 	}
 
