@@ -33059,6 +33059,64 @@ func (q *sqlQuerier) InsertTemplateVersion(ctx context.Context, arg InsertTempla
 	return err
 }
 
+const insertTemplateVersionIfNameUnused = `-- name: InsertTemplateVersionIfNameUnused :execrows
+INSERT INTO
+	template_versions (
+		id,
+		template_id,
+		organization_id,
+		created_at,
+		updated_at,
+		"name",
+		message,
+		readme,
+		job_id,
+		created_by,
+		source_example_id
+	)
+VALUES
+	($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT ON CONSTRAINT template_versions_template_id_name_key DO NOTHING
+`
+
+type InsertTemplateVersionIfNameUnusedParams struct {
+	ID              uuid.UUID      `db:"id" json:"id"`
+	TemplateID      uuid.NullUUID  `db:"template_id" json:"template_id"`
+	OrganizationID  uuid.UUID      `db:"organization_id" json:"organization_id"`
+	CreatedAt       time.Time      `db:"created_at" json:"created_at"`
+	UpdatedAt       time.Time      `db:"updated_at" json:"updated_at"`
+	Name            string         `db:"name" json:"name"`
+	Message         string         `db:"message" json:"message"`
+	Readme          string         `db:"readme" json:"readme"`
+	JobID           uuid.UUID      `db:"job_id" json:"job_id"`
+	CreatedBy       uuid.UUID      `db:"created_by" json:"created_by"`
+	SourceExampleID sql.NullString `db:"source_example_id" json:"source_example_id"`
+}
+
+// InsertTemplateVersionIfNameUnused matches InsertTemplateVersion, but returns
+// zero affected rows when the template already has a version with this name.
+// Unlike a unique violation, this does not abort the surrounding transaction,
+// so callers can retry with a different name. Other conflicts still error.
+func (q *sqlQuerier) InsertTemplateVersionIfNameUnused(ctx context.Context, arg InsertTemplateVersionIfNameUnusedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertTemplateVersionIfNameUnused,
+		arg.ID,
+		arg.TemplateID,
+		arg.OrganizationID,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+		arg.Name,
+		arg.Message,
+		arg.Readme,
+		arg.JobID,
+		arg.CreatedBy,
+		arg.SourceExampleID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const unarchiveTemplateVersion = `-- name: UnarchiveTemplateVersion :exec
 UPDATE
 	template_versions

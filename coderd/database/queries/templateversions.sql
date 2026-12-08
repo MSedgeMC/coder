@@ -93,6 +93,29 @@ INSERT INTO
 VALUES
 	($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
 
+-- InsertTemplateVersionIfNameUnused matches InsertTemplateVersion, but returns
+-- zero affected rows when the template already has a version with this name.
+-- Unlike a unique violation, this does not abort the surrounding transaction,
+-- so callers can retry with a different name. Other conflicts still error.
+-- name: InsertTemplateVersionIfNameUnused :execrows
+INSERT INTO
+	template_versions (
+		id,
+		template_id,
+		organization_id,
+		created_at,
+		updated_at,
+		"name",
+		message,
+		readme,
+		job_id,
+		created_by,
+		source_example_id
+	)
+VALUES
+	($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT ON CONSTRAINT template_versions_template_id_name_key DO NOTHING;
+
 -- name: UpdateTemplateVersionByID :exec
 UPDATE
 	template_versions

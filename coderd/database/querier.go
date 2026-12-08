@@ -1369,6 +1369,11 @@ type sqlcQuerier interface {
 	InsertTelemetryLock(ctx context.Context, arg InsertTelemetryLockParams) error
 	InsertTemplate(ctx context.Context, arg InsertTemplateParams) error
 	InsertTemplateVersion(ctx context.Context, arg InsertTemplateVersionParams) error
+	// InsertTemplateVersionIfNameUnused matches InsertTemplateVersion, but returns
+	// zero affected rows when the template already has a version with this name.
+	// Unlike a unique violation, this does not abort the surrounding transaction,
+	// so callers can retry with a different name. Other conflicts still error.
+	InsertTemplateVersionIfNameUnused(ctx context.Context, arg InsertTemplateVersionIfNameUnusedParams) (int64, error)
 	InsertTemplateVersionParameter(ctx context.Context, arg InsertTemplateVersionParameterParams) (TemplateVersionParameter, error)
 	InsertTemplateVersionTerraformValuesByJobID(ctx context.Context, arg InsertTemplateVersionTerraformValuesByJobIDParams) error
 	InsertTemplateVersionVariable(ctx context.Context, arg InsertTemplateVersionVariableParams) (TemplateVersionVariable, error)

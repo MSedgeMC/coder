@@ -1863,6 +1863,22 @@ func (q *querier) authorizeChatProjectMemory(ctx context.Context, action policy.
 	return q.authorizeContext(ctx, action, memory.RBACObject(project))
 }
 
+// authorizeInsertTemplateVersion checks permission to insert a template
+// version attached to templateID, or an unattached version in orgID.
+func (q *querier) authorizeInsertTemplateVersion(ctx context.Context, templateID uuid.NullUUID, orgID uuid.UUID) error {
+	if !templateID.Valid {
+		// Making a new template version is the same permission as creating a new template.
+		return q.authorizeContext(ctx, policy.ActionCreate, rbac.ResourceTemplate.InOrg(orgID))
+	}
+	// Must do an authorized fetch to prevent leaking template ids this way.
+	tpl, err := q.GetTemplateByID(ctx, templateID.UUID)
+	if err != nil {
+		return err
+	}
+	// Check the create permission on the template.
+	return q.authorizeContext(ctx, policy.ActionCreate, tpl)
+}
+
 func (q *querier) AcquireExternalAuthLinkRefreshLease(ctx context.Context, arg database.AcquireExternalAuthLinkRefreshLeaseParams) (database.ExternalAuthLink, error) {
 	fetch := func(ctx context.Context, arg database.AcquireExternalAuthLinkRefreshLeaseParams) (database.ExternalAuthLink, error) {
 		return q.db.GetExternalAuthLink(ctx, database.GetExternalAuthLinkParams{UserID: arg.UserID, ProviderID: arg.ProviderID})
@@ -7012,26 +7028,17 @@ func (q *querier) InsertTemplate(ctx context.Context, arg database.InsertTemplat
 }
 
 func (q *querier) InsertTemplateVersion(ctx context.Context, arg database.InsertTemplateVersionParams) error {
-	if !arg.TemplateID.Valid {
-		// Making a new template version is the same permission as creating a new template.
-		err := q.authorizeContext(ctx, policy.ActionCreate, rbac.ResourceTemplate.InOrg(arg.OrganizationID))
-		if err != nil {
-			return err
-		}
-	} else {
-		// Must do an authorized fetch to prevent leaking template ids this way.
-		tpl, err := q.GetTemplateByID(ctx, arg.TemplateID.UUID)
-		if err != nil {
-			return err
-		}
-		// Check the create permission on the template.
-		err = q.authorizeContext(ctx, policy.ActionCreate, tpl)
-		if err != nil {
-			return err
-		}
+	if err := q.authorizeInsertTemplateVersion(ctx, arg.TemplateID, arg.OrganizationID); err != nil {
+		return err
 	}
-
 	return q.db.InsertTemplateVersion(ctx, arg)
+}
+
+func (q *querier) InsertTemplateVersionIfNameUnused(ctx context.Context, arg database.InsertTemplateVersionIfNameUnusedParams) (int64, error) {
+	if err := q.authorizeInsertTemplateVersion(ctx, arg.TemplateID, arg.OrganizationID); err != nil {
+		return 0, err
+	}
+	return q.db.InsertTemplateVersionIfNameUnused(ctx, arg)
 }
 
 func (q *querier) InsertTemplateVersionParameter(ctx context.Context, arg database.InsertTemplateVersionParameterParams) (database.TemplateVersionParameter, error) {

@@ -4888,6 +4888,14 @@ func (m queryMetricsStore) InsertTemplateVersion(ctx context.Context, arg databa
 	return r0
 }
 
+func (m queryMetricsStore) InsertTemplateVersionIfNameUnused(ctx context.Context, arg database.InsertTemplateVersionIfNameUnusedParams) (int64, error) {
+	start := time.Now()
+	r0, r1 := m.s.InsertTemplateVersionIfNameUnused(ctx, arg)
+	m.queryLatencies.WithLabelValues("InsertTemplateVersionIfNameUnused").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "InsertTemplateVersionIfNameUnused").Inc()
+	return r0, r1
+}
+
 func (m queryMetricsStore) InsertTemplateVersionParameter(ctx context.Context, arg database.InsertTemplateVersionParameterParams) (database.TemplateVersionParameter, error) {
 	start := time.Now()
 	r0, r1 := m.s.InsertTemplateVersionParameter(ctx, arg)

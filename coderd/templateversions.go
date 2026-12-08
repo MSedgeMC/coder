@@ -1647,11 +1647,14 @@ func (api *API) postTemplateVersionsByOrganization(rw http.ResponseWriter, r *ht
 	var matchedProvisioners codersdk.MatchedProvisioners
 	err = api.Database.InTx(func(tx database.Store) error {
 		var err error
-		templateVersion, provisionerJob, matchedProvisioners, err = insertTemplateVersion(ctx, tx, api.Logger, organization.ID, apiKey.UserID, file.ID, &req, tags)
+		templateVersion, provisionerJob, matchedProvisioners, err = insertTemplateVersion(
+			ctx, tx, api.Logger, organization.ID, apiKey.UserID, file.ID, &req, tags,
+			namesgenerator.NameDigitWith,
+		)
 		return err
 	}, nil)
 	if err != nil {
-		if database.IsUniqueViolation(err, database.UniqueTemplateVersionsTemplateIDNameKey) {
+		if xerrors.Is(err, errTemplateVersionNameConflict) {
 			httpapi.Write(ctx, rw, http.StatusConflict, codersdk.Response{
 				Message: fmt.Sprintf("A template version with name %q already exists for this template.", req.Name),
 				Validations: []codersdk.ValidationError{{
@@ -1684,8 +1687,11 @@ func (api *API) postTemplateVersionsByOrganization(rw http.ResponseWriter, r *ht
 		warnings))
 }
 
+var errTemplateVersionNameConflict = xerrors.New("template version name already exists")
+
 // insertTemplateVersion creates a template version and its import job using the
-// caller's transaction. It fills in the request's name when none is provided.
+// caller's transaction. It fills in the request's name when none is provided,
+// trying up to three generated names on a name conflict.
 func insertTemplateVersion(
 	ctx context.Context,
 	tx database.Store,
@@ -1693,6 +1699,7 @@ func insertTemplateVersion(
 	organizationID, userID, fileID uuid.UUID,
 	req *codersdk.CreateTemplateVersionRequest,
 	tags map[string]string,
+	nameGenerator func(string) string,
 ) (database.TemplateVersion, database.ProvisionerJob, codersdk.MatchedProvisioners, error) {
 	var templateVersion database.TemplateVersion
 	var provisionerJob database.ProvisionerJob
@@ -1776,11 +1783,8 @@ func insertTemplateVersion(
 		}
 	}
 
-	if req.Name == "" {
-		req.Name = namesgenerator.NameDigitWith("_")
-	}
-
-	err = tx.InsertTemplateVersion(ctx, database.InsertTemplateVersionParams{
+	generateName := req.Name == ""
+	insertParams := database.InsertTemplateVersionIfNameUnusedParams{
 		ID:             templateVersionID,
 		TemplateID:     templateID,
 		OrganizationID: organizationID,
@@ -1795,9 +1799,24 @@ func insertTemplateVersion(
 			String: req.ExampleID,
 			Valid:  req.ExampleID != "",
 		},
-	})
-	if err != nil {
-		return templateVersion, provisionerJob, matchedProvisioners, xerrors.Errorf("insert template version: %w", err)
+	}
+	const maxAttempts = 3
+	for attempt := range maxAttempts {
+		if generateName {
+			req.Name = nameGenerator("_")
+		}
+		insertParams.Name = req.Name
+		// A name conflict returns zero rows without aborting the transaction.
+		inserted, err := tx.InsertTemplateVersionIfNameUnused(ctx, insertParams)
+		if err != nil {
+			return templateVersion, provisionerJob, matchedProvisioners, xerrors.Errorf("insert template version: %w", err)
+		}
+		if inserted != 0 {
+			break
+		}
+		if !generateName || attempt == maxAttempts-1 {
+			return templateVersion, provisionerJob, matchedProvisioners, errTemplateVersionNameConflict
+		}
 	}
 
 	templateVersion, err = tx.GetTemplateVersionByID(ctx, templateVersionID)

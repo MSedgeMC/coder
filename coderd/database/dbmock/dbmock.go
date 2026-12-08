@@ -9209,6 +9209,21 @@ func (mr *MockStoreMockRecorder) InsertTemplateVersion(ctx, arg any) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertTemplateVersion", reflect.TypeOf((*MockStore)(nil).InsertTemplateVersion), ctx, arg)
 }
 
+// InsertTemplateVersionIfNameUnused mocks base method.
+func (m *MockStore) InsertTemplateVersionIfNameUnused(ctx context.Context, arg database.InsertTemplateVersionIfNameUnusedParams) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InsertTemplateVersionIfNameUnused", ctx, arg)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// InsertTemplateVersionIfNameUnused indicates an expected call of InsertTemplateVersionIfNameUnused.
+func (mr *MockStoreMockRecorder) InsertTemplateVersionIfNameUnused(ctx, arg any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertTemplateVersionIfNameUnused", reflect.TypeOf((*MockStore)(nil).InsertTemplateVersionIfNameUnused), ctx, arg)
+}
+
 // InsertTemplateVersionParameter mocks base method.
 func (m *MockStore) InsertTemplateVersionParameter(ctx context.Context, arg database.InsertTemplateVersionParameterParams) (database.TemplateVersionParameter, error) {
 	m.ctrl.T.Helper()

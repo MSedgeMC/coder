@@ -3819,6 +3819,62 @@ func TestUpdateSystemUser(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestInsertTemplateVersionIfNameUnused(t *testing.T) {
+	t.Parallel()
+
+	db, _ := dbtestutil.NewDB(t)
+	ctx := testutil.Context(t, testutil.WaitLong)
+	org := dbgen.Organization(t, db, database.Organization{})
+	user := dbgen.User(t, db, database.User{})
+	tpl := dbgen.Template(t, db, database.Template{OrganizationID: org.ID, CreatedBy: user.ID})
+	existing := dbgen.TemplateVersion(t, db, database.TemplateVersion{
+		TemplateID:     uuid.NullUUID{UUID: tpl.ID, Valid: true},
+		OrganizationID: org.ID,
+		CreatedBy:      user.ID,
+	})
+
+	newParams := func(name string) database.InsertTemplateVersionIfNameUnusedParams {
+		return database.InsertTemplateVersionIfNameUnusedParams{
+			ID:             uuid.New(),
+			TemplateID:     uuid.NullUUID{UUID: tpl.ID, Valid: true},
+			OrganizationID: org.ID,
+			CreatedAt:      dbtime.Now(),
+			UpdatedAt:      dbtime.Now(),
+			Name:           name,
+			JobID:          uuid.New(),
+			CreatedBy:      user.ID,
+		}
+	}
+
+	// A name conflict must leave the transaction usable so the caller can
+	// retry with another name.
+	retry := newParams("retry-" + existing.Name)
+	err := db.InTx(func(tx database.Store) error {
+		rows, err := tx.InsertTemplateVersionIfNameUnused(ctx, newParams(existing.Name))
+		require.NoError(t, err)
+		require.Zero(t, rows)
+
+		rows, err = tx.InsertTemplateVersionIfNameUnused(ctx, retry)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, rows)
+		return nil
+	}, nil)
+	require.NoError(t, err)
+
+	got, err := db.GetTemplateVersionByID(ctx, retry.ID)
+	require.NoError(t, err)
+	require.Equal(t, retry.Name, got.Name)
+	got, err = db.GetTemplateVersionByID(ctx, existing.ID)
+	require.NoError(t, err)
+	require.Equal(t, existing.JobID, got.JobID)
+
+	// Only the template name conflict is ignored.
+	duplicateID := newParams("dup-id-" + existing.Name)
+	duplicateID.ID = existing.ID
+	_, err = db.InsertTemplateVersionIfNameUnused(ctx, duplicateID)
+	require.True(t, database.IsUniqueViolation(err, database.UniqueTemplateVersionsPkey), "got %v", err)
+}
+
 func TestInsertUserServiceAccountConstraints(t *testing.T) {
 	t.Parallel()
 
