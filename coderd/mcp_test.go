@@ -4078,8 +4078,16 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 	orgID := owner.OrganizationID
 	userAdminClient, _ := coderdtest.CreateAnotherUser(t, ownerClient, orgID, rbac.RoleUserAdmin())
 	orgAdminClient, _ := coderdtest.CreateAnotherUser(t, ownerClient, orgID, rbac.ScopedRoleOrgAdmin(orgID))
-	memberClient, _ := coderdtest.CreateAnotherUser(t, ownerClient, orgID)
-	accountClient, account := coderdtest.CreateAnotherUser(t, ownerClient, orgID)
+	memberClient, member := coderdtest.CreateAnotherUser(t, ownerClient, orgID)
+	// The API creates a service account only with a license.
+	newServiceAccount := func(t *testing.T) (*codersdk.Client, database.User) {
+		t.Helper()
+		serviceAccount := dbgen.User(t, db, database.User{IsServiceAccount: true})
+		dbgen.OrganizationMember(t, db, database.OrganizationMember{OrganizationID: orgID, UserID: serviceAccount.ID})
+		_, token := dbgen.APIKey(t, db, database.APIKey{UserID: serviceAccount.ID})
+		return codersdk.New(ownerClient.URL, codersdk.WithSessionToken(token)), serviceAccount
+	}
+	accountClient, account := newServiceAccount(t)
 
 	createConfig := func(ctx context.Context, t *testing.T, adminClient *codersdk.Client, organizationID uuid.UUID, slug string) codersdk.MCPServerConfig {
 		t.Helper()
@@ -4148,10 +4156,10 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 			accountClient *codersdk.Client
 			account       string
 		}{
-			{"OwnerForAnotherUser", ownerClient, accountClient, account.ID.String()},
-			{"UserAdminForAnotherUser", userAdminClient, accountClient, account.Username},
+			{"OwnerForServiceAccount", ownerClient, accountClient, account.ID.String()},
+			{"UserAdminForServiceAccount", userAdminClient, accountClient, account.Username},
 			{"MemberForSelf", memberClient, memberClient, codersdk.Me},
-			{"KeyWithoutUserReadForAnotherUser", withoutUserReadClient, accountClient, account.Username},
+			{"KeyWithoutUserReadForServiceAccount", withoutUserReadClient, accountClient, account.Username},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -4171,7 +4179,7 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 
 				require.True(t, connected(ctx, t, tc.accountClient, config))
 				require.Equal(t, tc.starter == tc.accountClient, connected(ctx, t, tc.starter, config),
-					"the user who starts a flow for another user must not get the token")
+					"the user who starts a flow for a service account must not get the token")
 			})
 		}
 	})
@@ -4205,20 +4213,23 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 		config := createConfig(ctx, t, ownerClient, orgID, "start-rejected")
 
 		for _, tc := range []struct {
-			name   string
-			client *codersdk.Client
+			name    string
+			client  *codersdk.Client
+			account uuid.UUID
+			status  int
 		}{
-			{"MemberForAnotherUser", memberClient},
-			{"OrgAdminForAnotherUser", orgAdminClient},
+			{"MemberForServiceAccount", memberClient, account.ID, http.StatusForbidden},
+			{"OrgAdminForServiceAccount", orgAdminClient, account.ID, http.StatusForbidden},
+			{"OwnerForAnotherPerson", ownerClient, member.ID, http.StatusBadRequest},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 
 				ctx := testutil.Context(t, testutil.WaitLong)
-				res, err := tc.client.Request(ctx, http.MethodPost, connectPath(config, account.ID.String()), nil)
+				res, err := tc.client.Request(ctx, http.MethodPost, connectPath(config, tc.account.String()), nil)
 				require.NoError(t, err)
 				defer res.Body.Close()
-				require.Equal(t, http.StatusForbidden, res.StatusCode)
+				require.Equal(t, tc.status, res.StatusCode)
 				require.Empty(t, mcpOAuth2Cookies(res))
 			})
 		}
@@ -4247,7 +4258,7 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 		type flow struct {
 			starter codersdk.User
 			client  *codersdk.Client
-			account codersdk.User
+			account database.User
 			config  codersdk.MCPServerConfig
 			state   string
 			cookie  *http.Cookie
@@ -4286,7 +4297,7 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 
 				ctx := testutil.Context(t, testutil.WaitLong)
 				starterClient, starter := coderdtest.CreateAnotherUser(t, ownerClient, orgID, rbac.RoleUserAdmin())
-				_, flowAccount := coderdtest.CreateAnotherUser(t, ownerClient, orgID)
+				_, flowAccount := newServiceAccount(t)
 				config := createConfig(ctx, t, ownerClient, orgID, "rejected-"+strings.ToLower(tc.name))
 				authURL, flowCookie := coderdtest.StartMCPServerOAuth2Connect(t, starterClient, orgID, config.ID, flowAccount.ID)
 				f := &flow{starter: starter, client: starterClient, account: flowAccount, config: config, state: authURL.Query().Get("state"), cookie: flowCookie}
@@ -4337,7 +4348,7 @@ func TestMCPServerOAuth2ConnectForUser(t *testing.T) {
 		t.Parallel()
 
 		ctx := testutil.Context(t, testutil.WaitLong)
-		_, audited := coderdtest.CreateAnotherUser(t, ownerClient, orgID)
+		_, audited := newServiceAccount(t)
 		config := createConfig(ctx, t, ownerClient, orgID, "audit")
 
 		for range 2 {

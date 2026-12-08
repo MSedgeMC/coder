@@ -1287,8 +1287,7 @@ func (api *API) startMCPServerOAuth2Connect(rw http.ResponseWriter, r *http.Requ
 	}
 
 	// Do not start an authorization flow when its grant cannot be persisted.
-	if !api.Authorize(r, policy.ActionUpdatePersonal, rbac.ResourceUserObject(accountID)) {
-		httpapi.Forbidden(rw)
+	if _, ok := api.authorizeConnectionAccount(rw, r, accountID); !ok {
 		return "", false
 	}
 
