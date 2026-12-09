@@ -2,8 +2,10 @@ package chatprompt
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,7 +29,117 @@ const (
 	// cannot be decoded or carries an unknown future version, preventing
 	// unsafe re-execution of side effects.
 	ToolCallDecodeErrorMessage = "tool call outcome could not be decoded; inspect current state before retrying"
+
+	// ToolBatchUsagePartType marks the dedicated billing record for a local
+	// tool batch. Internal to chatd: the row is persisted with model
+	// visibility so it never reaches the API or SSE, and prompt replay drops
+	// it because the part converts to no provider content.
+	ToolBatchUsagePartType codersdk.ChatMessagePartType = "tool-batch-usage"
 )
+
+// UnbilledSubagentToolNames excludes parent-side orchestration tools from
+// local tool-batch billing because child chats bill their own runtime.
+var UnbilledSubagentToolNames = map[string]bool{
+	"spawn_agent":          true,
+	"wait_agent":           true,
+	"message_agent":        true,
+	"interrupt_agent":      true,
+	"list_agents":          true,
+	"list_subagent_models": true,
+}
+
+// BilledInterval is one billed tool call's execution window.
+type BilledInterval struct {
+	Start time.Time
+	End   time.Time
+}
+
+// BilledIntervalsDuration returns the union duration of valid intervals.
+// Overlaps count once, gaps do not, and inverted intervals are ignored.
+func BilledIntervalsDuration(intervals []BilledInterval) time.Duration {
+	valid := slices.DeleteFunc(slices.Clone(intervals), func(iv BilledInterval) bool {
+		return iv.End.Before(iv.Start)
+	})
+	if len(valid) == 0 {
+		return 0
+	}
+	slices.SortFunc(valid, func(a, b BilledInterval) int {
+		return a.Start.Compare(b.Start)
+	})
+	curStart, curEnd := valid[0].Start, valid[0].End
+	var total time.Duration
+	for _, iv := range valid[1:] {
+		if iv.Start.After(curEnd) {
+			total += curEnd.Sub(curStart)
+			curStart, curEnd = iv.Start, iv.End
+			continue
+		}
+		if iv.End.After(curEnd) {
+			curEnd = iv.End
+		}
+	}
+	return total + curEnd.Sub(curStart)
+}
+
+// BilledIntervalForJournalRow returns the billed interval for a chat_tool_calls
+// row being finalized at closedAt. Unbilled subagent orchestration tools and
+// rows without a start timestamp return (zero, false). Open dispatched rows
+// cap their end time at startedAt + (deadlineAt - dispatchedAt) so post-crash
+// downtime past a call's budget is never billed as active tool runtime.
+func BilledIntervalForJournalRow(
+	toolName string,
+	startedAt time.Time,
+	completedAt sql.NullTime,
+	dispatchedAt time.Time,
+	deadlineAt time.Time,
+	closedAt time.Time,
+) (BilledInterval, bool) {
+	if UnbilledSubagentToolNames[toolName] || startedAt.IsZero() {
+		return BilledInterval{}, false
+	}
+	end := closedAt
+	if completedAt.Valid && !completedAt.Time.IsZero() {
+		end = completedAt.Time
+	} else if !dispatchedAt.IsZero() && !deadlineAt.IsZero() {
+		if budget := deadlineAt.Sub(dispatchedAt); budget > 0 {
+			if budgetEnd := startedAt.Add(budget); end.IsZero() || end.After(budgetEnd) {
+				end = budgetEnd
+			}
+		}
+	}
+	if end.IsZero() || end.Before(startedAt) {
+		return BilledInterval{}, false
+	}
+	return BilledInterval{Start: startedAt, End: end}, true
+}
+
+// ToolBatchUsageMessage builds the content and runtime_ms for the dedicated
+// model-visibility tool-batch-usage row. Returns ok == false when runtime has
+// no whole millisecond.
+func ToolBatchUsageMessage(runtime time.Duration, billedCalls int) (content pqtype.NullRawMessage, runtimeMs int64, ok bool, err error) {
+	runtimeMs = runtime.Milliseconds()
+	if runtimeMs <= 0 {
+		return pqtype.NullRawMessage{}, 0, false, nil
+	}
+	payload, err := json.Marshal(struct {
+		BilledMs    int64 `json:"billed_ms"`
+		BilledCalls int   `json:"billed_calls"`
+	}{
+		BilledMs:    runtimeMs,
+		BilledCalls: billedCalls,
+	})
+	if err != nil {
+		return pqtype.NullRawMessage{}, 0, false, xerrors.Errorf("marshal tool batch usage payload: %w", err)
+	}
+	content, err = MarshalParts([]codersdk.ChatMessagePart{{
+		Type:   ToolBatchUsagePartType,
+		Result: payload,
+	}})
+	if err != nil {
+		return pqtype.NullRawMessage{}, 0, false, xerrors.Errorf("marshal tool batch usage part: %w", err)
+	}
+	return content, runtimeMs, true, nil
+}
 
 // ToolCallRecord is the versioned JSONB payload persisted in
 // chat_tool_calls.result after a tool call finishes or expires.

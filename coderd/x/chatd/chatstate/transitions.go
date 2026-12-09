@@ -684,7 +684,7 @@ func sendMessageQueueCapacityError(from ExecutionState, queue QueueState, busy B
 }
 
 func (tx *Tx) sendMessageDirect(chat database.Chat, input SendMessageInput) (SendMessageResult, error) {
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, "Tool execution interrupted by new user message", false)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, "Tool execution interrupted by new user message", false)
 	if err != nil {
 		return SendMessageResult{}, err
 	}
@@ -861,7 +861,7 @@ func (tx *Tx) EditMessage(input EditMessageInput) (EditMessageResult, error) {
 	}); err != nil {
 		return EditMessageResult{}, xerrors.Errorf("cancel chat tool calls after edited message: %w", err)
 	}
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, "Tool execution interrupted by message edit", false)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, "Tool execution interrupted by message edit", false)
 	if err != nil {
 		return EditMessageResult{}, err
 	}
@@ -1278,7 +1278,7 @@ func (tx *Tx) advanceQueue(chat database.Chat) (database.Chat, queuedDelivery, e
 // sets the chat running with last_error cleared. Every outstanding tool
 // call, dynamic or not, is closed first so the LLM history stays valid.
 func (tx *Tx) promoteQueuedRows(chat database.Chat, rows []database.ChatQueuedMessage) (database.Chat, queuedDelivery, error) {
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, "Tool execution interrupted by queued message promotion", false)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, "Tool execution interrupted by queued message promotion", false)
 	if err != nil {
 		return database.Chat{}, queuedDelivery{}, err
 	}
@@ -1453,7 +1453,7 @@ func (tx *Tx) Interrupt(input InterruptInput) (InterruptResult, error) {
 			FinishedInterruption: true,
 		}, nil
 	case StateA0, StateA1, StateA1P:
-		cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, reason, true)
+		cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, reason, true)
 		if err != nil {
 			return InterruptResult{}, err
 		}
@@ -1491,7 +1491,7 @@ func (tx *Tx) finishUnownedInterruption(chat database.Chat, reason string) (unow
 	if chat.WorkerID.Valid {
 		return unownedInterruption{}, xerrors.New("finish unowned interruption: chat is owned")
 	}
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, reason, false)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, reason, false)
 	if err != nil {
 		return unownedInterruption{}, err
 	}
@@ -2055,7 +2055,7 @@ func (tx *Tx) CancelRequiresAction(input CancelRequiresActionInput) (CancelRequi
 	if reason == "" {
 		reason = "Tool execution timed out"
 	}
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, reason, true)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, reason, true)
 	if err != nil {
 		return CancelRequiresActionResult{}, err
 	}
@@ -2115,7 +2115,7 @@ func (tx *Tx) ReconcileInvalidState(input ReconcileInvalidStateInput) (Reconcile
 	if reason == "" {
 		reason = "Tool execution canceled due to invalid chat state"
 	}
-	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, reason, true)
+	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, tx.logger, chat, reason, true)
 	if err != nil {
 		return ReconcileInvalidStateResult{}, err
 	}

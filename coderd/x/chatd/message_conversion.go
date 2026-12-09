@@ -282,18 +282,8 @@ func nullInt64IfNonZero(value int64) sql.NullInt64 {
 }
 
 // toolBatchUsagePartType marks the dedicated billing record for a local
-// tool batch. Internal to chatd: the row is persisted with model
-// visibility so it never reaches the API or SSE, and prompt replay drops
-// it because the part converts to no provider content.
-const toolBatchUsagePartType codersdk.ChatMessagePartType = "tool-batch-usage"
-
-// toolBatchUsagePayload is the audit payload stored on the usage record.
-// It duplicates the row's runtime_ms so the billed window survives in
-// content for debugging, alongside how many call intervals produced it.
-type toolBatchUsagePayload struct {
-	BilledMs    int64 `json:"billed_ms"`
-	BilledCalls int   `json:"billed_calls"`
-}
+// tool batch.
+const toolBatchUsagePartType = chatprompt.ToolBatchUsagePartType
 
 // batchUsageMessage builds the single model-invisible row that carries a
 // local tool batch's billed runtime. Usage sums runtime_ms across rows,
@@ -306,23 +296,9 @@ func batchUsageMessage(
 	runtime time.Duration,
 	billedCalls int,
 ) (chatstate.Message, bool, error) {
-	runtimeMs := runtime.Milliseconds()
-	if runtimeMs <= 0 {
-		return chatstate.Message{}, false, nil
-	}
-	payload, err := json.Marshal(toolBatchUsagePayload{
-		BilledMs:    runtimeMs,
-		BilledCalls: billedCalls,
-	})
-	if err != nil {
-		return chatstate.Message{}, false, xerrors.Errorf("marshal tool batch usage payload: %w", err)
-	}
-	content, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{{
-		Type:   toolBatchUsagePartType,
-		Result: payload,
-	}})
-	if err != nil {
-		return chatstate.Message{}, false, xerrors.Errorf("marshal tool batch usage part: %w", err)
+	content, runtimeMs, ok, err := chatprompt.ToolBatchUsageMessage(runtime, billedCalls)
+	if err != nil || !ok {
+		return chatstate.Message{}, ok, err
 	}
 	msg := baseMessage(database.ChatMessageRoleTool, database.ChatMessageVisibilityModel, modelConfigID, contentVersion, content)
 	msg.RuntimeMs = sql.NullInt64{Int64: runtimeMs, Valid: true}

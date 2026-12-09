@@ -259,7 +259,7 @@ func (o chatWorkerOptions) retryOptions() retryWrapperOptions {
 }
 
 func (s *taskStarter) StartInterrupt(ctx context.Context, input chatWorkerTaskStartInput) error {
-	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID)
+	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID).WithLogger(s.opts.Logger)
 	var (
 		chat        database.Chat
 		cancelable  []fantasy.ToolCallContent
@@ -392,7 +392,7 @@ func (s *taskStarter) runAfterInterruptionOutcome(ctx context.Context, outcome i
 }
 
 func (s *taskStarter) StartRequiresActionTimeout(ctx context.Context, input chatWorkerTaskStartInput) error {
-	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID)
+	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID).WithLogger(s.opts.Logger)
 	if s.server.disableCallerSuppliedTools {
 		return s.cancelRequiresAction(ctx, machine, input, "Tool execution canceled because caller-supplied tools are disabled")
 	}
@@ -503,7 +503,7 @@ func (s *taskStarter) cancelRequiresAction(
 }
 
 func (s *taskStarter) StartAbandon(ctx context.Context, input chatWorkerTaskStartInput) error {
-	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID)
+	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID).WithLogger(s.opts.Logger)
 	mismatch := false
 	_, err := machine.Update(ctx, func(tx *chatstate.Tx, _ database.Store, snapshot *chatstate.ChatSnapshot) error {
 		chat := snapshot.Chat
@@ -911,8 +911,15 @@ func committedPendingLocalToolCancellationMessages(
 			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
 				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
 			))
-			if !unbilledSubagentToolNames[call.ToolName] && !claimed.StartedAt.IsZero() {
-				intervals = append(intervals, chatloop.BilledInterval{Start: claimed.StartedAt, End: completedAt})
+			if iv, ok := chatprompt.BilledIntervalForJournalRow(
+				call.ToolName,
+				claimed.StartedAt,
+				claimed.CompletedAt,
+				claimed.DispatchedAt,
+				claimed.DeadlineAt,
+				interruptedAt,
+			); ok {
+				intervals = append(intervals, iv)
 			}
 			continue
 		}
@@ -935,28 +942,33 @@ func committedPendingLocalToolCancellationMessages(
 			CreatedAt: interruptedAt,
 		})
 
+		// Bill only started calls. Prefer durable journal timestamps (capped at
+		// budget deadline), falling back to in-memory episode timings.
+		if row, ok := journalByID[callID]; hasID && ok && !row.StartedAt.IsZero() {
+			if iv, billed := chatprompt.BilledIntervalForJournalRow(
+				call.ToolName,
+				row.StartedAt,
+				row.CompletedAt,
+				row.DispatchedAt,
+				row.DeadlineAt,
+				interruptedAt,
+			); billed {
+				intervals = append(intervals, iv)
+			}
+			continue
+		}
 		if unbilledSubagentToolNames[call.ToolName] {
 			continue
 		}
-		// Bill only started calls. Prefer durable journal timestamps, falling
-		// back to in-memory episode timings.
-		var start, end time.Time
-		if row, ok := journalByID[callID]; hasID && ok && !row.StartedAt.IsZero() {
-			start = row.StartedAt
-			if row.CompletedAt.Valid && !row.CompletedAt.Time.IsZero() {
-				end = row.CompletedAt.Time
-			}
-		} else if occurrence, ok := toolCompletions[i]; ok {
-			start = occurrence.StartedAt
-			end = occurrence.CompletedAt
-		}
-		if start.IsZero() {
+		occurrence, ok := toolCompletions[i]
+		if !ok || occurrence.StartedAt.IsZero() {
 			continue
 		}
+		end := occurrence.CompletedAt
 		if end.IsZero() {
 			end = interruptedAt
 		}
-		intervals = append(intervals, chatloop.BilledInterval{Start: start, End: end})
+		intervals = append(intervals, chatloop.BilledInterval{Start: occurrence.StartedAt, End: end})
 	}
 
 	if messageID > 0 && len(tombstoneIDs) > 0 {

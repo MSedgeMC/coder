@@ -525,7 +525,7 @@ func (s *taskStarter) StartGeneration(ctx context.Context, input chatWorkerTaskS
 	if input.TurnID == uuid.Nil {
 		input.TurnID = uuid.New()
 	}
-	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID)
+	machine := chatstate.NewChatMachine(s.opts.Store, s.opts.Pubsub, input.ChatID).WithLogger(s.opts.Logger)
 	deletedToolCallsChecked := false
 	for {
 		chat, messages, err := loadGenerationState(ctx, machine, input)

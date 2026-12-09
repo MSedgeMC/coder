@@ -2,6 +2,7 @@ package chatprompt_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"testing"
 	"time"
@@ -152,4 +153,59 @@ func TestProjectToolResultMessagesAttachmentsAndUserResult(t *testing.T) {
 	require.Len(t, modelParts, 1)
 	require.Contains(t, string(modelParts[0].Result), "model summary")
 	require.Equal(t, mcpID, modelParts[0].MCPServerConfigID.UUID)
+}
+
+func TestBilledIntervalForJournalRowAndUnionDuration(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	// Unbilled subagent orchestration tools are excluded.
+	_, ok := chatprompt.BilledIntervalForJournalRow(
+		"wait_agent",
+		base,
+		sql.NullTime{Time: base.Add(30 * time.Second), Valid: true},
+		base,
+		base.Add(60*time.Second),
+		base.Add(30*time.Second),
+	)
+	require.False(t, ok)
+
+	// Completed row uses [startedAt, completedAt].
+	ivCompleted, ok := chatprompt.BilledIntervalForJournalRow(
+		"execute",
+		base,
+		sql.NullTime{Time: base.Add(20 * time.Second), Valid: true},
+		base,
+		base.Add(60*time.Second),
+		base.Add(10*time.Minute),
+	)
+	require.True(t, ok)
+	require.Equal(t, base, ivCompleted.Start)
+	require.Equal(t, base.Add(20*time.Second), ivCompleted.End)
+
+	// Open dispatched row caps end at min(closedAt, startedAt + budget) so post-crash downtime is not billed.
+	ivCapped, ok := chatprompt.BilledIntervalForJournalRow(
+		"execute",
+		base.Add(10*time.Second),
+		sql.NullTime{},
+		base,
+		base.Add(30*time.Second),
+		base.Add(2*time.Hour),
+	)
+	require.True(t, ok)
+	require.Equal(t, base.Add(10*time.Second), ivCapped.Start)
+	require.Equal(t, base.Add(40*time.Second), ivCapped.End)
+
+	// Union merges overlapping intervals [0,20s] and [10s,40s] => 40s.
+	require.Equal(t, 40*time.Second, chatprompt.BilledIntervalsDuration([]chatprompt.BilledInterval{ivCompleted, ivCapped}))
+
+	// Batch usage message round-trips expected fields.
+	content, runtimeMs, ok, err := chatprompt.ToolBatchUsageMessage(40*time.Second, 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int64(40000), runtimeMs)
+	require.Contains(t, string(content.RawMessage), `"type":"tool-batch-usage"`)
+	require.Contains(t, string(content.RawMessage), `"billed_ms":40000`)
+	require.Contains(t, string(content.RawMessage), `"billed_calls":2`)
 }

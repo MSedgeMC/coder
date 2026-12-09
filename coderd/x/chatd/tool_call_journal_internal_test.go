@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,8 +16,10 @@ import (
 	fantasyopenai "charm.land/fantasy/providers/openai"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"golang.org/x/xerrors"
 
+	"cdr.dev/slog/v3"
 	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/coderd/database"
 	"github.com/coder/coder/v2/coderd/database/dbgen"
@@ -30,6 +33,7 @@ import (
 	"github.com/coder/coder/v2/codersdk"
 	"github.com/coder/coder/v2/codersdk/toolsdk/workspacetools"
 	"github.com/coder/coder/v2/codersdk/workspacesdk"
+	"github.com/coder/coder/v2/codersdk/workspacesdk/agentconnmock"
 	"github.com/coder/coder/v2/testutil"
 	"github.com/coder/quartz"
 )
@@ -1451,6 +1455,614 @@ func TestOwnedInterrupt_DeduplicatesBufferedAttachmentsAndClosesDynamicSibling(t
 	require.NoError(t, err)
 	require.Equal(t, "call-dyn", dynParts[0].ToolCallID)
 	require.True(t, dynParts[0].IsError)
+}
+
+func TestToolCallJournal_CompleteCASMissWinnerAndFenceLost(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-win", "read_file", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-cancel", "read_file", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-lookup-stale", "read_file", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-win", ToolName: "read_file", Input: `{}`},
+		{ToolCallID: "call-cancel", ToolName: "read_file", Input: `{}`},
+		{ToolCallID: "call-lookup-stale", ToolName: "read_file", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	// Case 1: Complete CAS-miss where a second worker already completed the row -> returns winner's result.
+	t.Run("CompleteCASMissReplaysWinner", func(t *testing.T) {
+		t.Parallel()
+		subCtx := testutil.Context(t, testutil.WaitShort)
+		winCalls := calls[:1]
+		journal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		tool := &journalTestMCPTool{
+			name: "read_file",
+			run: func(runCtx context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				// Simulate another worker winning the CAS before this worker finishes.
+				encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
+					Version:  chatprompt.ToolCallRecordVersion,
+					Response: fantasy.NewTextResponse(`{"winner":"pod-b"}`),
+				})
+				require.NoError(t, err)
+				n, err := env.db.CompleteChatToolCall(runCtx, database.CompleteChatToolCallParams{
+					Status:      database.ChatToolCallStatusCompleted,
+					Result:      json.RawMessage(encoded),
+					CompletedAt: time.Now().UTC(),
+					ID:          ids["call-win"],
+				})
+				require.NoError(t, err)
+				require.Equal(t, int64(1), n)
+				return fantasy.NewTextResponse(`{"winner":"pod-a-stale"}`), nil
+			},
+		}
+		step, err := chatloop.ExecuteLocalTools(subCtx, chatloop.ExecuteLocalToolsOptions{
+			Tools:     []fantasy.AgentTool{tool},
+			ToolCalls: winCalls,
+			Journal:   journal,
+			Logger:    testutil.Logger(t),
+			Clock:     quartz.NewReal(),
+		})
+		require.NoError(t, err)
+		require.Len(t, step.Content, 1)
+		tr, ok := fantasy.AsContentType[fantasy.ToolResultContent](step.Content[0])
+		require.True(t, ok)
+		txt, isTxt := tr.Result.(fantasy.ToolResultOutputContentText)
+		require.True(t, isTxt)
+		require.JSONEq(t, `{"winner":"pod-b"}`, txt.Text)
+	})
+
+	// Case 2: Complete CAS-miss when row was canceled mid-flight -> returns FenceLost and aborts chatloop.
+	t.Run("CompleteCASMissCanceledAbortsBatch", func(t *testing.T) {
+		t.Parallel()
+		subCtx := testutil.Context(t, testutil.WaitShort)
+		cancelCalls := calls[1:2]
+		journal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		tool := &journalTestMCPTool{
+			name: "read_file",
+			run: func(runCtx context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				require.NoError(t, env.db.UpsertCanceledChatToolCalls(runCtx, database.UpsertCanceledChatToolCallsParams{
+					IDs:        []uuid.UUID{ids["call-cancel"]},
+					ChatID:     env.chat.ID,
+					MessageID:  env.assistantMsgID,
+					ToolNames:  []string{"read_file"},
+					CanceledAt: time.Now().UTC(),
+				}))
+				return fantasy.NewTextResponse(`{"late":"result"}`), nil
+			},
+		}
+		_, err := chatloop.ExecuteLocalTools(subCtx, chatloop.ExecuteLocalToolsOptions{
+			Tools:     []fantasy.AgentTool{tool},
+			ToolCalls: cancelCalls,
+			Journal:   journal,
+			Logger:    testutil.Logger(t),
+			Clock:     quartz.NewReal(),
+		})
+		require.ErrorIs(t, err, errTaskExpectedExit)
+	})
+
+	// Case 3: LookupTerminal when runner_id changed -> returns JournalActionFenceLost and aborts chatloop.
+	t.Run("LookupTerminalStaleRunnerReturnsFenceLost", func(t *testing.T) {
+		t.Parallel()
+		subCtx := testutil.Context(t, testutil.WaitShort)
+		callID := ids["call-lookup-stale"]
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, err := env.db.DispatchChatToolCall(subCtx, database.DispatchChatToolCallParams{
+			ID:             callID,
+			MessageID:      env.assistantMsgID,
+			ToolName:       "read_file",
+			RecoveryClass:  recoveryClassReplayable,
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
+			StartedAt:      now,
+			ChatID:         env.chat.ID,
+			RunnerID:       env.runnerID,
+			HistoryVersion: env.chat.HistoryVersion,
+		})
+		require.NoError(t, err)
+		encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
+			Version:  chatprompt.ToolCallRecordVersion,
+			Response: fantasy.NewTextResponse(`{"done":true}`),
+		})
+		require.NoError(t, err)
+		_, err = env.db.CompleteChatToolCall(subCtx, database.CompleteChatToolCallParams{
+			Status:      database.ChatToolCallStatusCompleted,
+			Result:      json.RawMessage(encoded),
+			CompletedAt: now.Add(time.Second),
+			ID:          callID,
+		})
+		require.NoError(t, err)
+
+		// Pass a stale runnerID that no longer matches chats.runner_id.
+		staleJournal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, uuid.New(), env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		_, err = chatloop.ExecuteLocalTools(subCtx, chatloop.ExecuteLocalToolsOptions{
+			Tools:     nil,
+			ToolCalls: calls[2:3],
+			Journal:   staleJournal,
+			Logger:    testutil.Logger(t),
+			Clock:     quartz.NewReal(),
+		})
+		require.ErrorIs(t, err, errTaskExpectedExit)
+	})
+}
+
+func TestToolCallJournal_ExpireOnResumeCASMiss(t *testing.T) {
+	t.Parallel()
+
+	t.Run("AnotherRunnerCompletedWins", func(t *testing.T) {
+		t.Parallel()
+		ctx := testutil.Context(t, testutil.WaitShort)
+		env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+			codersdk.ChatMessageToolCall("call-exp-win", "srv__mutate", json.RawMessage(`{}`)),
+		})
+		calls := []fantasy.ToolCallContent{{ToolCallID: "call-exp-win", ToolName: "srv__mutate", Input: `{}`}}
+		ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+		callID := ids["call-exp-win"]
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+			ID:             callID,
+			MessageID:      env.assistantMsgID,
+			ToolName:       "srv__mutate",
+			RecoveryClass:  recoveryClassAtMostOnce,
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
+			StartedAt:      now,
+			ChatID:         env.chat.ID,
+			RunnerID:       env.runnerID,
+			HistoryVersion: env.chat.HistoryVersion,
+		})
+		require.NoError(t, err)
+
+		// Inject a store wrapper whose CompleteChatToolCall lets another worker complete the row first.
+		raceStore := &casMissOnCompleteStore{
+			Store: env.db,
+			beforeComplete: func(c context.Context) {
+				encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
+					Version:  chatprompt.ToolCallRecordVersion,
+					Response: fantasy.NewTextResponse(`{"actual":"winner"}`),
+				})
+				require.NoError(t, err)
+				_, err = env.db.CompleteChatToolCall(c, database.CompleteChatToolCallParams{
+					Status:      database.ChatToolCallStatusCompleted,
+					Result:      json.RawMessage(encoded),
+					CompletedAt: now.Add(2 * time.Second),
+					ID:          callID,
+				})
+				require.NoError(t, err)
+			},
+		}
+		journal := newDBToolCallJournal(raceStore, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		res, err := journal.Begin(ctx, calls[0], &journalTestMCPTool{name: "srv__mutate"}, now)
+		require.NoError(t, err)
+		require.Equal(t, chatloop.JournalActionReplay, res.Action)
+		require.JSONEq(t, `{"actual":"winner"}`, res.Record.Response.Content)
+	})
+
+	t.Run("RowCanceledReturnsFenceLost", func(t *testing.T) {
+		t.Parallel()
+		ctx := testutil.Context(t, testutil.WaitShort)
+		env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+			codersdk.ChatMessageToolCall("call-exp-cancel", "srv__mutate", json.RawMessage(`{}`)),
+		})
+		calls := []fantasy.ToolCallContent{{ToolCallID: "call-exp-cancel", ToolName: "srv__mutate", Input: `{}`}}
+		ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+		callID := ids["call-exp-cancel"]
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+			ID:             callID,
+			MessageID:      env.assistantMsgID,
+			ToolName:       "srv__mutate",
+			RecoveryClass:  recoveryClassAtMostOnce,
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
+			StartedAt:      now,
+			ChatID:         env.chat.ID,
+			RunnerID:       env.runnerID,
+			HistoryVersion: env.chat.HistoryVersion,
+		})
+		require.NoError(t, err)
+
+		raceStore := &casMissOnCompleteStore{
+			Store: env.db,
+			beforeComplete: func(c context.Context) {
+				require.NoError(t, env.db.UpsertCanceledChatToolCalls(c, database.UpsertCanceledChatToolCallsParams{
+					IDs:        []uuid.UUID{callID},
+					ChatID:     env.chat.ID,
+					MessageID:  env.assistantMsgID,
+					ToolNames:  []string{"srv__mutate"},
+					CanceledAt: now.Add(time.Second),
+				}))
+			},
+		}
+		journal := newDBToolCallJournal(raceStore, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		res, err := journal.Begin(ctx, calls[0], &journalTestMCPTool{name: "srv__mutate"}, now)
+		require.NoError(t, err)
+		require.Equal(t, chatloop.JournalActionFenceLost, res.Action)
+		require.ErrorIs(t, res.FenceError, errTaskExpectedExit)
+	})
+}
+
+type casMissOnCompleteStore struct {
+	database.Store
+	once           sync.Once
+	beforeComplete func(context.Context)
+}
+
+func (s *casMissOnCompleteStore) CompleteChatToolCall(ctx context.Context, arg database.CompleteChatToolCallParams) (int64, error) {
+	s.once.Do(func() {
+		if s.beforeComplete != nil {
+			s.beforeComplete(ctx)
+		}
+	})
+	return s.Store.CompleteChatToolCall(ctx, arg)
+}
+
+func TestWaitToolsRemainingBudgetClampsAndSynthesizeWaitExpired(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SynthesizeWaitExpiredResponses", func(t *testing.T) {
+		t.Parallel()
+		acpResp := synthesizeWaitExpiredResponse(fantasy.ToolCallContent{
+			ToolName: "acp_wait_agent",
+			Input:    `{"harness_id":"claude","session_id":"sess-1","working_directory":"/work"}`,
+		})
+		require.False(t, acpResp.IsError)
+		require.Contains(t, acpResp.Content, `"timed_out":true`)
+		require.Contains(t, acpResp.Content, `"session_id":"sess-1"`)
+		userRes, err := chattool.UserResultFromMetadata(acpResp.Metadata)
+		require.NoError(t, err)
+		require.Contains(t, string(userRes), `"working_directory":"/work"`)
+
+		procResp := synthesizeWaitExpiredResponse(fantasy.ToolCallContent{
+			ToolName: "process_output",
+			Input:    `{"process_id":"p1"}`,
+		})
+		require.False(t, procResp.IsError)
+		var procExec workspacetools.ExecuteResult
+		require.NoError(t, json.Unmarshal([]byte(procResp.Content), &procExec))
+		require.True(t, procExec.Success)
+		require.True(t, procExec.Running)
+
+		defResp := synthesizeWaitExpiredResponse(fantasy.ToolCallContent{
+			ToolName: "custom_wait",
+			Input:    `{}`,
+		})
+		require.False(t, defResp.IsError)
+		require.JSONEq(t, `{"timed_out":true}`, defResp.Content)
+	})
+
+	t.Run("ProcessOutputRemainingBudgetClamps", func(t *testing.T) {
+		t.Parallel()
+		ctx := testutil.Context(t, testutil.WaitShort)
+		var gotOpts []*workspacesdk.ProcessOutputOptions
+		var gotDeadlines []time.Duration
+		conn := &fakeProcessOutputClampConn{
+			onOutput: func(callCtx context.Context, opts *workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error) {
+				gotOpts = append(gotOpts, opts)
+				if dl, ok := callCtx.Deadline(); ok {
+					gotDeadlines = append(gotDeadlines, time.Until(dl))
+				}
+				return workspacesdk.ProcessOutputResponse{Output: "running...", Running: true}, nil
+			},
+		}
+		tool := chattool.ProcessOutput(chattool.ProcessToolOptions{
+			GetWorkspaceConn: func(context.Context) (workspacesdk.AgentConn, error) {
+				return conn, nil
+			},
+		})
+
+		// Zero remaining budget -> non-blocking snapshot (opts == nil).
+		zeroCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    0,
+			HasRemainingDeclared: true,
+		})
+		resp, err := tool.Run(zeroCtx, fantasy.ToolCall{
+			ID:    "po-zero",
+			Name:  "process_output",
+			Input: `{"process_id":"p1","wait_timeout":"5m"}`,
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		require.Len(t, gotOpts, 1)
+		require.Nil(t, gotOpts[0], "0s remaining budget must issue non-blocking snapshot")
+
+		// Partly-used remaining budget (2s) -> clamped below declared 5m.
+		partialCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    2 * time.Second,
+			HasRemainingDeclared: true,
+		})
+		resp, err = tool.Run(partialCtx, fantasy.ToolCall{
+			ID:    "po-partial",
+			Name:  "process_output",
+			Input: `{"process_id":"p1","wait_timeout":"5m"}`,
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		require.Len(t, gotOpts, 2)
+		require.NotNil(t, gotOpts[1])
+		require.True(t, gotOpts[1].Wait)
+		require.NotEmpty(t, gotDeadlines)
+		require.LessOrEqual(t, gotDeadlines[len(gotDeadlines)-1], 3*time.Second)
+	})
+
+	t.Run("ACPWaitRemainingBudgetClamps", func(t *testing.T) {
+		t.Parallel()
+		ctx := testutil.Context(t, testutil.WaitShort)
+		ctx = chatloop.WithMessagePartPublisher(ctx, func(codersdk.ChatMessageRole, codersdk.ChatMessagePart) {})
+
+		// Partly-used remaining budget (30s) clamps a declared 300s timeout to 30s.
+		clk := quartz.NewMock(t)
+		conn := agentconnmock.NewMockAgentConn(gomock.NewController(t))
+		session := workspacesdk.ACPSession{
+			ID:                 workspacesdk.ACPSessionID{HarnessSlug: "test", WorkingDirectory: "/work", SessionID: "s1"},
+			HarnessDisplayName: "Assistant",
+		}
+		agentID := uuid.New()
+		conn.EXPECT().AgentID().Return(agentID).AnyTimes()
+		waitTrap := clk.Trap().AfterFunc("acp-wait")
+		defer waitTrap.Close()
+
+		conn.EXPECT().WatchACPSession(gomock.Any(), gomock.Any(), session.ID, gomock.Any()).DoAndReturn(
+			func(watchCtx context.Context, _ slog.Logger, _ workspacesdk.ACPSessionID, _ workspacesdk.ACPReadOptions) (<-chan workspacesdk.ACPEvent, io.Closer, error) {
+				ch := make(chan workspacesdk.ACPEvent, 1)
+				ch <- acpSnapshot(uuid.New(), 1, workspacesdk.ACPSessionStatusRunning)
+				go func() {
+					<-watchCtx.Done()
+					close(ch)
+				}()
+				return ch, io.NopCloser(nil), nil
+			},
+		).AnyTimes()
+
+		toolset := acpToolset{
+			clock:     clk,
+			logger:    testutil.Logger(t),
+			harnesses: []workspacesdk.ACPHarness{{Slug: "test", DisplayName: session.HarnessDisplayName}},
+			resolve:   func(context.Context) (workspacesdk.AgentConn, error) { return conn, nil },
+		}
+
+		timeoutSec := 300
+		partialCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    30 * time.Second,
+			HasRemainingDeclared: true,
+		})
+		resCh := make(chan fantasy.ToolResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, err := toolset.wait(partialCtx, acpWaitArgs{
+				HarnessID:        session.ID.HarnessSlug,
+				SessionID:        session.ID.SessionID,
+				WorkingDirectory: session.ID.WorkingDirectory,
+				TimeoutSeconds:   &timeoutSec,
+			}, fantasy.ToolCall{ID: "acp-1", Name: "acp_wait_agent"})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resCh <- r
+		}()
+		timerCall := waitTrap.MustWait(ctx)
+		timerCall.MustRelease(ctx)
+		require.Equal(t, 30*time.Second, timerCall.Duration, "acp_wait_agent must clamp timeout to remaining budget")
+		clk.Advance(30 * time.Second).MustWait(ctx)
+
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case r := <-resCh:
+			require.Contains(t, r.Content, `"timed_out":true`)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for acp_wait_agent clamped timeout")
+		}
+
+		// Zero remaining budget -> immediate timeout without waiting 5m.
+		zeroCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    0,
+			HasRemainingDeclared: true,
+		})
+		zeroResCh := make(chan fantasy.ToolResponse, 1)
+		zeroErrCh := make(chan error, 1)
+		go func() {
+			rZero, err := toolset.wait(zeroCtx, acpWaitArgs{
+				HarnessID:        session.ID.HarnessSlug,
+				SessionID:        session.ID.SessionID,
+				WorkingDirectory: session.ID.WorkingDirectory,
+				TimeoutSeconds:   &timeoutSec,
+			}, fantasy.ToolCall{ID: "acp-0", Name: "acp_wait_agent"})
+			if err != nil {
+				zeroErrCh <- err
+				return
+			}
+			zeroResCh <- rZero
+		}()
+		zeroCall := waitTrap.MustWait(ctx)
+		require.Equal(t, time.Duration(0), zeroCall.Duration, "0s remaining budget must arm 0s timer")
+		zeroCall.MustRelease(ctx)
+		clk.Advance(0).MustWait(ctx)
+		select {
+		case err := <-zeroErrCh:
+			require.NoError(t, err)
+		case rZero := <-zeroResCh:
+			require.Contains(t, rZero.Content, `"timed_out":true`)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for acp_wait_agent zero-budget timeout")
+		}
+	})
+
+	t.Run("WaitAgentRemainingBudgetAndCheckSubagentImmediate", func(t *testing.T) {
+		t.Parallel()
+		ctx := testutil.Context(t, testutil.WaitShort)
+		db, ps := dbtestutil.NewDB(t)
+		user := dbgen.User(t, db, database.User{})
+		org := dbgen.Organization(t, db, database.Organization{})
+		dbgen.OrganizationMember(t, db, database.OrganizationMember{UserID: user.ID, OrganizationID: org.ID})
+		dbgen.ChatProvider(t, db, database.ChatProvider{Provider: "openai", DisplayName: "OpenAI"})
+		model := dbgen.ChatModelConfig(t, db, database.ChatModelConfig{
+			Model:          "gpt-test",
+			ContextLimit:   128000,
+			OrganizationID: org.ID,
+		})
+
+		userRaw, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{codersdk.ChatMessageText("parent")})
+		require.NoError(t, err)
+		parentRes, err := chatstate.CreateChat(ctx, db, ps, chatstate.CreateChatInput{
+			OrganizationID:    org.ID,
+			OwnerID:           user.ID,
+			LastModelConfigID: model.ID,
+			Title:             "parent",
+			ClientType:        database.ChatClientTypeUi,
+			InitialMessages: []chatstate.Message{{
+				Role:           database.ChatMessageRoleUser,
+				Content:        userRaw,
+				Visibility:     database.ChatMessageVisibilityBoth,
+				ContentVersion: chatprompt.CurrentContentVersion,
+				ModelConfigID:  uuid.NullUUID{UUID: model.ID, Valid: true},
+				CreatedBy:      uuid.NullUUID{UUID: user.ID, Valid: true},
+			}},
+		})
+		require.NoError(t, err)
+
+		childRes, err := chatstate.CreateChat(ctx, db, ps, chatstate.CreateChatInput{
+			OrganizationID:    org.ID,
+			OwnerID:           user.ID,
+			ParentChatID:      uuid.NullUUID{UUID: parentRes.Chat.ID, Valid: true},
+			RootChatID:        uuid.NullUUID{UUID: parentRes.Chat.ID, Valid: true},
+			LastModelConfigID: model.ID,
+			Title:             "child-running",
+			ClientType:        database.ChatClientTypeUi,
+			InitialStatus:     database.ChatStatusRunning,
+			InitialMessages: []chatstate.Message{{
+				Role:           database.ChatMessageRoleUser,
+				Content:        userRaw,
+				Visibility:     database.ChatMessageVisibilityBoth,
+				ContentVersion: chatprompt.CurrentContentVersion,
+				ModelConfigID:  uuid.NullUUID{UUID: model.ID, Valid: true},
+				CreatedBy:      uuid.NullUUID{UUID: user.ID, Valid: true},
+			}},
+		})
+		require.NoError(t, err)
+
+		clk := quartz.NewMock(t)
+		srv := &Server{
+			db:     db,
+			pubsub: ps,
+			clock:  clk,
+			logger: testutil.Logger(t),
+		}
+		tools, err := srv.subagentTools(ctx, func() database.Chat { return parentRes.Chat }, model.ID)
+		require.NoError(t, err)
+		var waitTool fantasy.AgentTool
+		for _, tool := range tools {
+			if tool.Info().Name == "wait_agent" {
+				waitTool = tool
+				break
+			}
+		}
+		require.NotNil(t, waitTool)
+
+		// 1. Zero remaining budget while child is still running -> checkSubagentImmediate returns timed_out=true.
+		zeroCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    0,
+			HasRemainingDeclared: true,
+		})
+		resp, err := waitTool.Run(zeroCtx, fantasy.ToolCall{
+			ID:    "wait-0-running",
+			Name:  "wait_agent",
+			Input: `{"chat_id":"` + childRes.Chat.ID.String() + `","timeout_seconds":300}`,
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		var res1 subagentAwaitResult
+		require.NoError(t, json.Unmarshal([]byte(resp.Content), &res1))
+		require.True(t, res1.TimedOut)
+		require.Equal(t, "running", res1.Status)
+
+		// 2. Partly-used remaining budget (45s) clamps declared 300s timer to 45s.
+		awaitTrap := clk.Trap().NewTimer("chatd", "subagent_await")
+		defer awaitTrap.Close()
+		partialCtx := chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+			RemainingDeclared:    45 * time.Second,
+			HasRemainingDeclared: true,
+		})
+		waitResCh := make(chan fantasy.ToolResponse, 1)
+		waitErrCh := make(chan error, 1)
+		go func() {
+			r, err := waitTool.Run(partialCtx, fantasy.ToolCall{
+				ID:    "wait-partial",
+				Name:  "wait_agent",
+				Input: `{"chat_id":"` + childRes.Chat.ID.String() + `","timeout_seconds":300}`,
+			})
+			if err != nil {
+				waitErrCh <- err
+				return
+			}
+			waitResCh <- r
+		}()
+		timerCall := awaitTrap.MustWait(ctx)
+		timerCall.MustRelease(ctx)
+		require.Equal(t, 45*time.Second, timerCall.Duration, "wait_agent must clamp timeout to remaining budget")
+		clk.Advance(45 * time.Second).MustWait(ctx)
+
+		select {
+		case err := <-waitErrCh:
+			require.NoError(t, err)
+		case r := <-waitResCh:
+			var res2 subagentAwaitResult
+			require.NoError(t, json.Unmarshal([]byte(r.Content), &res2))
+			require.True(t, res2.TimedOut)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for clamped wait_agent")
+		}
+
+		// 3. Zero remaining budget when child has already finished -> checkSubagentImmediate returns report (not timed_out).
+		assistantRaw, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{codersdk.ChatMessageText("child report")})
+		require.NoError(t, err)
+		childMachine := chatstate.NewChatMachine(db, ps, childRes.Chat.ID)
+		_, err = childMachine.Update(ctx, func(tx *chatstate.Tx, _ database.Store, _ *chatstate.ChatSnapshot) error {
+			if _, err := tx.Acquire(chatstate.AcquireInput{WorkerID: uuid.New(), RunnerID: uuid.New()}); err != nil {
+				return err
+			}
+			if _, err := tx.CommitStep(chatstate.CommitStepInput{
+				Messages: []chatstate.Message{{
+					Role:           database.ChatMessageRoleAssistant,
+					Content:        assistantRaw,
+					Visibility:     database.ChatMessageVisibilityBoth,
+					ContentVersion: chatprompt.CurrentContentVersion,
+					ModelConfigID:  uuid.NullUUID{UUID: model.ID, Valid: true},
+				}},
+			}); err != nil {
+				return err
+			}
+			_, err := tx.FinishTurn(chatstate.FinishTurnInput{})
+			return err
+		})
+		require.NoError(t, err)
+
+		respDone, err := waitTool.Run(zeroCtx, fantasy.ToolCall{
+			ID:    "wait-0-done",
+			Name:  "wait_agent",
+			Input: `{"chat_id":"` + childRes.Chat.ID.String() + `","timeout_seconds":300}`,
+		})
+		require.NoError(t, err)
+		require.False(t, respDone.IsError)
+		var res3 subagentAwaitResult
+		require.NoError(t, json.Unmarshal([]byte(respDone.Content), &res3))
+		require.False(t, res3.TimedOut)
+		require.Equal(t, "waiting", res3.Status)
+		require.NotNil(t, res3.Report)
+		require.Equal(t, "child report", *res3.Report)
+	})
+}
+
+type fakeProcessOutputClampConn struct {
+	workspacesdk.AgentConn
+	onOutput func(context.Context, *workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error)
+}
+
+func (f *fakeProcessOutputClampConn) ProcessOutput(ctx context.Context, _ string, opts *workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error) {
+	return f.onOutput(ctx, opts)
 }
 
 type fakeExecuteBudgetConn struct {

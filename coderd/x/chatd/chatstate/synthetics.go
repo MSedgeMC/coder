@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"charm.land/fantasy"
@@ -36,6 +35,7 @@ import (
 func synthesizePendingToolCancellations(
 	ctx context.Context,
 	store database.Store,
+	logger slog.Logger,
 	chat database.Chat,
 	reason string,
 	dynamicOnly bool,
@@ -77,6 +77,7 @@ func synthesizePendingToolCancellations(
 	toolCallIDs := chattool.ToolCallIDs(chat.ID, messageID, fantasyCalls)
 
 	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
+	journalByID := make(map[uuid.UUID]database.ChatToolCall)
 	if messageID > 0 {
 		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
 			ChatID:    chat.ID,
@@ -88,13 +89,24 @@ func synthesizePendingToolCancellations(
 		for _, row := range claimedRows {
 			claimedByID[row.ID] = row
 		}
+		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
+			ChatID:    chat.ID,
+			MessageID: messageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("load chat tool calls: %w", err)
+		}
+		for _, row := range allRows {
+			journalByID[row.ID] = row
+		}
 	}
 
+	closedAt := time.Now().UTC()
 	projectedInputs := make([]chatprompt.ProjectedToolResultInput, 0, len(calls))
 	var (
 		tombstoneIDs   []uuid.UUID
 		tombstoneNames []string
-		billedWindows  []billedInterval
+		billedWindows  []chatprompt.BilledInterval
 	)
 	for _, call := range calls {
 		callID, hasID := toolCallIDs[call.ToolCallID]
@@ -104,16 +116,35 @@ func synthesizePendingToolCancellations(
 				completedAt = claimed.CompletedAt.Time
 			}
 			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
-				ctx, slog.Make(), call.ToolCallID, call.ToolName, claimed.Result, completedAt,
+				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
 			))
-			if !unbilledOrchestrationToolNames[call.ToolName] && !claimed.StartedAt.IsZero() && !completedAt.IsZero() {
-				billedWindows = append(billedWindows, billedInterval{start: claimed.StartedAt, end: completedAt})
+			if iv, billed := chatprompt.BilledIntervalForJournalRow(
+				call.ToolName,
+				claimed.StartedAt,
+				claimed.CompletedAt,
+				claimed.DispatchedAt,
+				claimed.DeadlineAt,
+				closedAt,
+			); billed {
+				billedWindows = append(billedWindows, iv)
 			}
 			continue
 		}
 		if hasID {
 			tombstoneIDs = append(tombstoneIDs, callID)
 			tombstoneNames = append(tombstoneNames, call.ToolName)
+			if row, ok := journalByID[callID]; ok {
+				if iv, billed := chatprompt.BilledIntervalForJournalRow(
+					call.ToolName,
+					row.StartedAt,
+					row.CompletedAt,
+					row.DispatchedAt,
+					row.DeadlineAt,
+					closedAt,
+				); billed {
+					billedWindows = append(billedWindows, iv)
+				}
+			}
 		}
 		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
 			Content: fantasy.ToolResultContent{
@@ -130,13 +161,13 @@ func synthesizePendingToolCancellations(
 			ChatID:     chat.ID,
 			MessageID:  messageID,
 			ToolNames:  tombstoneNames,
-			CanceledAt: time.Now().UTC(),
+			CanceledAt: closedAt,
 		}); err != nil {
 			return nil, xerrors.Errorf("upsert canceled chat tool calls: %w", err)
 		}
 	}
 
-	projected, err := chatprompt.ProjectToolResultMessages(ctx, slog.Make(), projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
+	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
 	if err != nil {
 		return nil, err
 	}
@@ -150,85 +181,22 @@ func synthesizePendingToolCancellations(
 			ModelConfigID:  uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: true},
 		})
 	}
-	if usageMsg, ok, err := syntheticBatchUsageMessage(chat.LastModelConfigID, billedWindows); err != nil {
+	if content, runtimeMs, ok, err := chatprompt.ToolBatchUsageMessage(
+		chatprompt.BilledIntervalsDuration(billedWindows),
+		len(billedWindows),
+	); err != nil {
 		return nil, err
 	} else if ok {
-		out = append(out, usageMsg)
+		out = append(out, Message{
+			Role:           database.ChatMessageRoleTool,
+			Content:        content,
+			Visibility:     database.ChatMessageVisibilityModel,
+			ContentVersion: chatprompt.CurrentContentVersion,
+			ModelConfigID:  uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: chat.LastModelConfigID != uuid.Nil},
+			RuntimeMs:      sql.NullInt64{Int64: runtimeMs, Valid: true},
+		})
 	}
 	return out, nil
-}
-
-// unbilledOrchestrationToolNames mirrors chatd.unbilledSubagentToolNames so
-// parent-side orchestration tools are not double-billed alongside child chats.
-var unbilledOrchestrationToolNames = map[string]bool{
-	"spawn_agent":          true,
-	"wait_agent":           true,
-	"message_agent":        true,
-	"interrupt_agent":      true,
-	"list_agents":          true,
-	"list_subagent_models": true,
-}
-
-type billedInterval struct {
-	start time.Time
-	end   time.Time
-}
-
-func syntheticBatchUsageMessage(modelConfigID uuid.UUID, intervals []billedInterval) (Message, bool, error) {
-	runtimeMs := unionIntervalDuration(intervals).Milliseconds()
-	if runtimeMs <= 0 {
-		return Message{}, false, nil
-	}
-	payload, err := json.Marshal(struct {
-		BilledMs    int64 `json:"billed_ms"`
-		BilledCalls int   `json:"billed_calls"`
-	}{
-		BilledMs:    runtimeMs,
-		BilledCalls: len(intervals),
-	})
-	if err != nil {
-		return Message{}, false, xerrors.Errorf("marshal tool batch usage payload: %w", err)
-	}
-	content, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{{
-		Type:   codersdk.ChatMessagePartType("tool-batch-usage"),
-		Result: payload,
-	}})
-	if err != nil {
-		return Message{}, false, xerrors.Errorf("marshal tool batch usage part: %w", err)
-	}
-	return Message{
-		Role:           database.ChatMessageRoleTool,
-		Content:        content,
-		Visibility:     database.ChatMessageVisibilityModel,
-		ContentVersion: chatprompt.CurrentContentVersion,
-		ModelConfigID:  uuid.NullUUID{UUID: modelConfigID, Valid: modelConfigID != uuid.Nil},
-		RuntimeMs:      sql.NullInt64{Int64: runtimeMs, Valid: true},
-	}, true, nil
-}
-
-func unionIntervalDuration(intervals []billedInterval) time.Duration {
-	valid := slices.DeleteFunc(slices.Clone(intervals), func(iv billedInterval) bool {
-		return iv.end.Before(iv.start)
-	})
-	if len(valid) == 0 {
-		return 0
-	}
-	slices.SortFunc(valid, func(a, b billedInterval) int {
-		return a.start.Compare(b.start)
-	})
-	curStart, curEnd := valid[0].start, valid[0].end
-	var total time.Duration
-	for _, iv := range valid[1:] {
-		if iv.start.After(curEnd) {
-			total += curEnd.Sub(curStart)
-			curStart, curEnd = iv.start, iv.end
-			continue
-		}
-		if iv.end.After(curEnd) {
-			curEnd = iv.end
-		}
-	}
-	return total + curEnd.Sub(curStart)
 }
 
 // pendingDynamicToolCallIDs returns the dynamic tool-call IDs on the
