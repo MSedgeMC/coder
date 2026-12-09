@@ -23,6 +23,7 @@ import {
 	formValuesToTTLRequest,
 } from "#/pages/WorkspaceSettingsPage/WorkspaceSchedulePage/formToRequest";
 import type { WorkspaceScheduleFormValues } from "#/pages/WorkspaceSettingsPage/WorkspaceSchedulePage/WorkspaceScheduleForm";
+import { ExcludeWorkspacesField } from "./ExcludeWorkspacesField";
 import { scheduleToFormValues } from "./userWorkspaceSchedule";
 
 /** How long the form waits after the last edit before it saves. */
@@ -30,6 +31,7 @@ const SAVE_DELAY_MS = 1000;
 
 type FormValues = WorkspaceScheduleFormValues & {
 	applyToExisting: boolean;
+	excludedIds: string[];
 };
 
 type UserWorkspaceScheduleFormProps = {
@@ -49,19 +51,27 @@ export const UserWorkspaceScheduleForm: React.FC<
 	UserWorkspaceScheduleFormProps
 > = ({ schedule, workspaces, now, saveError, onSave }) => {
 	const applyId = useId();
+	const allExcluded = (values: FormValues) =>
+		values.applyToExisting &&
+		Boolean(workspaces?.length) &&
+		workspaces?.every(({ id }) => values.excludedIds.includes(id));
 	// Seeded once, so the refetch after a save keeps edits made since.
 	const [values, setValues] = useState<FormValues>(() => ({
 		...scheduleToFormValues(schedule),
 		applyToExisting: schedule.apply_to_existing_workspaces ?? false,
+		excludedIds: [...(schedule.excluded_workspace_ids ?? [])],
 	}));
 	const { debounced: saveLater } = useDebouncedFunction((next: FormValues) => {
-		if (hasNoDays(next)) {
+		if (hasNoDays(next) || allExcluded(next)) {
 			return;
 		}
 		onSave({
 			autostart_schedule: formValuesToAutostartRequest(next).schedule ?? "",
 			ttl_ms: formValuesToTTLRequest(next).ttl_ms ?? undefined,
 			...(next.applyToExisting && { apply_to_existing_workspaces: true }),
+			...(next.excludedIds.length > 0 && {
+				excluded_workspace_ids: next.excludedIds,
+			}),
 		});
 	}, SAVE_DELAY_MS);
 
@@ -156,6 +166,18 @@ export const UserWorkspaceScheduleForm: React.FC<
 							</p>
 						</div>
 					</div>
+					{values.applyToExisting && workspaces && (
+						<ExcludeWorkspacesField
+							workspaces={workspaces}
+							excludedIds={values.excludedIds}
+							error={
+								allExcluded(values)
+									? "All workspaces are excluded. Remove at least one, or uncheck the option above."
+									: undefined
+							}
+							onChange={(excludedIds) => edit({ excludedIds })}
+						/>
+					)}
 				</ScheduleSection>
 			)}
 		</div>
