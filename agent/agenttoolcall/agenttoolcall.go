@@ -3,9 +3,10 @@
 package agenttoolcall
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"time"
 
@@ -31,35 +32,110 @@ type key struct {
 
 type entry struct {
 	expiresAt time.Time
+	running   bool
 	canceled  bool
-	done      chan struct{} // closed once resp is set; nil if a cancel created the entry
+	aborted   bool
+	cancelRun context.CancelFunc
+	done      chan struct{} // closed once resp is set or entry is aborted; nil if a cancel created the entry
 	resp      workspacesdk.CancelToolCallResponse
 }
 
 // Table remembers tool calls by chat ID and tool call ID.
 type Table struct {
-	clock   quartz.Clock
-	cancel  func(ctx context.Context, chatID, id uuid.UUID)
-	mu      sync.Mutex
-	entries map[key]*entry
+	agentCtx context.Context
+	clock    quartz.Clock
+	cancel   func(ctx context.Context, chatID, id uuid.UUID)
+	mu       sync.Mutex
+	entries  map[key]*entry
 }
 
 // New returns a Table that calls cancel to stop work a canceled tool call
-// left running, such as a process.
-func New(clock quartz.Clock, cancel func(ctx context.Context, chatID, id uuid.UUID)) *Table {
-	return &Table{clock: clock, cancel: cancel, entries: make(map[key]*entry)}
+// left running, such as a process. agentCtx bounds detached handler runs to the
+// agent's lifetime.
+func New(agentCtx context.Context, clock quartz.Clock, cancel func(ctx context.Context, chatID, id uuid.UUID)) *Table {
+	if agentCtx == nil {
+		agentCtx = context.Background()
+	}
+	return &Table{agentCtx: agentCtx, clock: clock, cancel: cancel, entries: make(map[key]*entry)}
 }
 
-// add stores e under k and deletes expired entries. t.mu must be held.
+// add stores e under k and deletes expired completed entries. t.mu must be held.
 func (t *Table) add(k key, e *entry) {
 	now := t.clock.Now()
 	e.expiresAt = now.Add(forgetAfter)
 	for k, old := range t.entries {
-		if now.After(old.expiresAt) {
+		if !old.running && now.After(old.expiresAt) {
 			delete(t.entries, k)
 		}
 	}
 	t.entries[k] = e
+}
+
+// shouldDetach reports whether a route should run with a context detached from
+// the first caller's request cancellation. Routes that block on long-running
+// desktop or MCP work without /tool-calls/{id}/cancel wiring keep the caller's
+// request context so cancellation stops them immediately.
+func shouldDetach(path string) bool {
+	if path == "/api/v0/desktop/action" || path == "/api/v0/mcp/call-tool" {
+		return false
+	}
+	return true
+}
+
+// responseRecorder captures a handler's response while distinguishing handlers
+// that return without writing a header from handlers that write 200 OK.
+type responseRecorder struct {
+	header      http.Header
+	body        bytes.Buffer
+	status      int
+	wroteHeader bool
+}
+
+func newResponseRecorder() *responseRecorder {
+	return &responseRecorder{header: make(http.Header)}
+}
+
+func (r *responseRecorder) Header() http.Header {
+	return r.header
+}
+
+func (r *responseRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.status = code
+	r.wroteHeader = true
+}
+
+func (r *responseRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.body.Write(p)
+}
+
+func (r *responseRecorder) savedResponse() workspacesdk.CancelToolCallResponse {
+	return workspacesdk.CancelToolCallResponse{
+		Received:    true,
+		Status:      r.status,
+		ContentType: r.header.Get("Content-Type"),
+		Body:        r.body.Bytes(),
+	}
+}
+
+// errorTrackingReader wraps the outermost request body before any handler
+// applies http.MaxBytesReader, recording non-EOF transport read errors.
+type errorTrackingReader struct {
+	io.ReadCloser
+	readErr error
+}
+
+func (r *errorTrackingReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && r.readErr == nil {
+		r.readErr = err
+	}
+	return n, err
 }
 
 // Middleware runs each tool call request once and responds to repeats
@@ -74,62 +150,151 @@ func (t *Table) Middleware(next http.Handler) http.Handler {
 		}
 		k := key{chatID: chat.ID, id: chat.ToolCallID}
 
-		t.mu.Lock()
-		e, found := t.entries[k]
-		canceled := found && e.canceled
-		if found {
-			e.expiresAt = t.clock.Now().Add(forgetAfter)
-		} else {
-			e = &entry{done: make(chan struct{})}
-			t.add(k, e)
-		}
-		t.mu.Unlock()
+		for {
+			t.mu.Lock()
+			e, found := t.entries[k]
+			canceled := found && e.canceled
+			if found {
+				e.expiresAt = t.clock.Now().Add(forgetAfter)
+			} else {
+				e = &entry{running: true, done: make(chan struct{})}
+				t.add(k, e)
+			}
+			t.mu.Unlock()
 
-		if canceled {
-			httpapi.Write(ctx, rw, http.StatusConflict, codersdk.Response{
-				Message: "Tool call was canceled.",
-			})
+			if canceled {
+				httpapi.Write(ctx, rw, http.StatusConflict, codersdk.Response{
+					Message: "Tool call was canceled.",
+				})
+				return
+			}
+			if !found {
+				aborted, rec := t.run(k, e, next, r)
+				if aborted {
+					// Return the handler's error response (if any) to caller #1
+					// rather than looping to retry a broken body reader.
+					if ctx.Err() != nil {
+						return
+					}
+					if rec.wroteHeader {
+						if ct := rec.header.Get("Content-Type"); ct != "" {
+							rw.Header().Set("Content-Type", ct)
+						}
+						rw.WriteHeader(rec.status)
+						_, _ = rw.Write(rec.body.Bytes())
+					}
+					return
+				}
+			}
+			select {
+			case <-e.done:
+			case <-ctx.Done():
+				return
+			}
+			t.mu.Lock()
+			aborted := e.aborted
+			resp := e.resp
+			t.mu.Unlock()
+			if aborted {
+				continue
+			}
+			if !resp.Received {
+				httpapi.Write(ctx, rw, http.StatusConflict, codersdk.Response{
+					Message: "Tool call was canceled.",
+				})
+				return
+			}
+			if resp.ContentType != "" {
+				rw.Header().Set("Content-Type", resp.ContentType)
+			}
+			rw.WriteHeader(resp.Status)
+			_, _ = rw.Write(resp.Body)
 			return
 		}
-		if !found {
-			run(e, next, r)
-		}
-		select {
-		case <-e.done:
-		case <-ctx.Done():
-			return
-		}
-		rw.Header().Set("Content-Type", e.resp.ContentType)
-		rw.WriteHeader(e.resp.Status)
-		_, _ = rw.Write(e.resp.Body)
 	})
 }
 
-// run runs next and saves its response in e. If next panics, run saves a
-// 500 so that waiters are released.
-func run(e *entry, next http.Handler, r *http.Request) {
-	rec := httptest.NewRecorder()
+// run executes next and saves its response in e. It returns aborted=true if the
+// request was dropped due to an incomplete body upload without cancellation.
+func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborted bool, rec *responseRecorder) {
+	baseCtx := r.Context()
+	if shouldDetach(r.URL.Path) {
+		baseCtx = context.WithoutCancel(baseCtx)
+	}
+	runCtx, cancelRun := context.WithCancel(baseCtx)
+	stopAgent := context.AfterFunc(t.agentCtx, cancelRun)
+	defer stopAgent()
+	defer cancelRun()
+
+	t.mu.Lock()
+	e.cancelRun = cancelRun
+	if e.canceled {
+		cancelRun()
+	}
+	t.mu.Unlock()
+
+	req := r.Clone(runCtx)
+	var bodyTracker *errorTrackingReader
+	if req.Body != nil {
+		bodyTracker = &errorTrackingReader{ReadCloser: req.Body}
+		req.Body = bodyTracker
+	}
+
+	rec = newResponseRecorder()
+	finished := false
 	defer func() {
-		if e.resp.Status == 0 {
-			rec = httptest.NewRecorder()
-			httpapi.Write(r.Context(), rec, http.StatusInternalServerError, codersdk.Response{
+		var resp workspacesdk.CancelToolCallResponse
+		dropEntry := false
+		if !finished {
+			// Handler panicked.
+			panicRec := newResponseRecorder()
+			httpapi.Write(runCtx, panicRec, http.StatusInternalServerError, codersdk.Response{
 				Message: "Tool call failed with an internal error. Its outcome is unknown.",
 			})
-			e.resp = savedResponse(rec)
+			resp = panicRec.savedResponse()
+		} else if bodyTracker != nil && bodyTracker.readErr != nil && (!rec.wroteHeader || rec.status >= http.StatusBadRequest) {
+			dropEntry = true
+		} else if !rec.wroteHeader {
+			synthRec := newResponseRecorder()
+			if runCtx.Err() != nil {
+				httpapi.Write(runCtx, synthRec, http.StatusConflict, codersdk.Response{
+					Message: "Tool call was canceled.",
+				})
+			} else {
+				httpapi.Write(runCtx, synthRec, http.StatusInternalServerError, codersdk.Response{
+					Message: "Tool call returned without writing a response. Its outcome is unknown.",
+				})
+			}
+			resp = synthRec.savedResponse()
+		} else {
+			resp = rec.savedResponse()
 		}
+
+		t.mu.Lock()
+		e.running = false
+		e.cancelRun = nil
+		e.expiresAt = t.clock.Now().Add(forgetAfter)
+		if dropEntry {
+			if e.canceled {
+				// Keep canceled tombstone with Received: false so no later retry runs.
+				e.resp = workspacesdk.CancelToolCallResponse{}
+			} else {
+				if t.entries[k] == e {
+					delete(t.entries, k)
+				}
+				e.aborted = true
+				aborted = true
+			}
+		} else {
+			e.resp = resp
+		}
+		t.mu.Unlock()
 		close(e.done)
 	}()
-	next.ServeHTTP(rec, r)
-	e.resp = savedResponse(rec)
-}
 
-func savedResponse(rec *httptest.ResponseRecorder) workspacesdk.CancelToolCallResponse {
-	return workspacesdk.CancelToolCallResponse{
-		Received:    true,
-		Status:      rec.Code,
-		ContentType: rec.Header().Get("Content-Type"),
-		Body:        rec.Body.Bytes(),
-	}
+	next.ServeHTTP(rec, req)
+	finished = true
+	return false, rec
 }
 
 // Routes returns the handler for POST /{id}/cancel.
@@ -157,14 +322,20 @@ func (t *Table) handleCancel(rw http.ResponseWriter, r *http.Request) {
 
 	t.mu.Lock()
 	e, found := t.entries[k]
+	var cancelRun context.CancelFunc
 	if found {
 		e.canceled = true
 		e.expiresAt = t.clock.Now().Add(forgetAfter)
+		cancelRun = e.cancelRun
 	} else {
 		e = &entry{canceled: true}
 		t.add(k, e)
 	}
 	t.mu.Unlock()
+
+	if cancelRun != nil {
+		cancelRun()
+	}
 
 	if e.done == nil {
 		t.cancel(ctx, chat.ID, id)

@@ -220,7 +220,7 @@ func TestAPISessionRecoveryWriteDeadline(t *testing.T) {
 			info := createTestSession(t, m, dir)
 			m = restartTestManager(t, m, dir)
 			api := NewAPI(m)
-			toolCalls := agenttoolcall.New(m.clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+			toolCalls := agenttoolcall.New(t.Context(), m.clock, func(context.Context, uuid.UUID, uuid.UUID) {})
 			router := chi.NewRouter()
 			router.Use(agentchat.Middleware, api.WriteDeadlineMiddleware, toolCalls.Middleware)
 			router.Mount("/api/v0/acp", api.Routes())
@@ -272,7 +272,7 @@ func TestAPISessionRecoveryWriteDeadline(t *testing.T) {
 func TestAPIAndStreamReplay(t *testing.T) {
 	t.Parallel()
 	m, dir, _ := newTestManager(t, fakeHarnessModeBoth)
-	toolCalls := agenttoolcall.New(m.clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+	toolCalls := agenttoolcall.New(t.Context(), m.clock, func(context.Context, uuid.UUID, uuid.UUID) {})
 	handler := agentchat.Middleware(toolCalls.Middleware(NewAPI(m).Routes()))
 	headers := http.Header{workspacesdk.CoderChatIDHeader: {uuid.NewString()}, workspacesdk.CoderToolCallIDHeader: {uuid.NewString()}}
 	req := workspacesdk.ACPCreateSessionRequest{HarnessSlug: "fake", WorkingDirectory: dir}

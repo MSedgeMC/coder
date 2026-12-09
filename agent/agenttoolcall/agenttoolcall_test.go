@@ -1,11 +1,15 @@
 package agenttoolcall_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,7 +58,7 @@ func newTestServer(t *testing.T) *testServer {
 		entered:       make(chan struct{}, 10),
 		cancelEntered: make(chan struct{}, 10),
 	}
-	table := agenttoolcall.New(s.clock, func(_ context.Context, chatID, id uuid.UUID) {
+	table := agenttoolcall.New(t.Context(), s.clock, func(_ context.Context, chatID, id uuid.UUID) {
 		s.canceled <- canceledCall{chatID: chatID, id: id, runsFinished: s.finished.Load()}
 	})
 	r := chi.NewRouter()
@@ -269,4 +273,441 @@ func TestCancel(t *testing.T) {
 		c := testutil.RequireReceive(ctx, t, s.canceled)
 		require.EqualValues(t, 1, c.runsFinished, "the cancel hook runs after the run, so a process still starting is stopped")
 	})
+}
+
+// failingBodyReader returns data first, then an explicit transport error.
+type failingBodyReader struct {
+	data    []byte
+	err     error
+	blocked chan struct{} // optional gate before returning err
+	read    bool
+}
+
+func (r *failingBodyReader) Read(p []byte) (int, error) {
+	if !r.read && len(r.data) > 0 {
+		r.read = true
+		n := copy(p, r.data)
+		return n, nil
+	}
+	if r.blocked != nil {
+		<-r.blocked
+	}
+	return 0, r.err
+}
+
+func (*failingBodyReader) Close() error { return nil }
+
+func TestMidBodyUploadDropAndWaiterRetry(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+	var runs atomic.Int64
+	startedFirst := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/write-file", func(rw http.ResponseWriter, req *http.Request) {
+		n := runs.Add(1)
+		if n == 1 {
+			startedFirst <- struct{}{}
+		}
+		data, err := io.ReadAll(req.Body)
+		if err != nil {
+			httpapi.Write(req.Context(), rw, http.StatusBadRequest, codersdk.Response{
+				Message: "read body failed",
+				Detail:  err.Error(),
+			})
+			return
+		}
+		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: string(data)})
+	})
+
+	chatID, id := uuid.New(), uuid.New()
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", &failingBodyReader{
+			data:    []byte("partial"),
+			err:     io.ErrUnexpectedEOF,
+			blocked: releaseFirst,
+		})
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		firstDone <- rw
+	}()
+
+	testutil.RequireReceive(ctx, t, startedFirst)
+
+	waiterDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", strings.NewReader("complete-body"))
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		waiterDone <- rw
+	}()
+
+	// Let caller #1 fail mid-body; its entry must be dropped so waiter retries fresh.
+	close(releaseFirst)
+	firstResp := testutil.RequireReceive(ctx, t, firstDone)
+	require.Equal(t, http.StatusBadRequest, firstResp.Code)
+
+	waiterResp := testutil.RequireReceive(ctx, t, waiterDone)
+	require.Equal(t, http.StatusOK, waiterResp.Code)
+	require.Equal(t, "complete-body", message(t, waiterResp.Body.Bytes()))
+	require.EqualValues(t, 2, runs.Load())
+
+	// Subsequent retry receives the cached 200 without re-running.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", strings.NewReader("ignored"))
+	req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+	rw := httptest.NewRecorder()
+	r.ServeHTTP(rw, req)
+	require.Equal(t, http.StatusOK, rw.Code)
+	require.Equal(t, "complete-body", message(t, rw.Body.Bytes()))
+	require.EqualValues(t, 2, runs.Load())
+}
+
+func TestMidBodyUploadWithConcurrentCancelKeepsTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+	var runs atomic.Int64
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelEntered := make(chan struct{}, 1)
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/write-file", func(rw http.ResponseWriter, req *http.Request) {
+		runs.Add(1)
+		started <- struct{}{}
+		_, err := io.ReadAll(req.Body)
+		if err != nil {
+			httpapi.Write(req.Context(), rw, http.StatusBadRequest, codersdk.Response{Message: "read failed"})
+			return
+		}
+		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "ok"})
+	})
+	cancels := table.Routes()
+	r.Mount("/api/v0/tool-calls", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		cancelEntered <- struct{}{}
+		cancels.ServeHTTP(rw, req)
+	}))
+
+	chatID, id := uuid.New(), uuid.New()
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", &failingBodyReader{
+			data:    []byte("partial"),
+			err:     io.ErrUnexpectedEOF,
+			blocked: release,
+		})
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		firstDone <- rw
+	}()
+
+	testutil.RequireReceive(ctx, t, started)
+
+	cancelDone := make(chan workspacesdk.CancelToolCallResponse, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/tool-calls/"+id.String()+"/cancel", nil)
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		require.Equal(t, http.StatusOK, rw.Code)
+		var resp workspacesdk.CancelToolCallResponse
+		require.NoError(t, json.NewDecoder(rw.Body).Decode(&resp))
+		cancelDone <- resp
+	}()
+
+	testutil.RequireReceive(ctx, t, cancelEntered)
+	// Wait until handleCancel has marked the entry canceled by checking that
+	// a new request already sees 409 Conflict before releasing the body read.
+	require.Eventually(t, func() bool {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", strings.NewReader("probe"))
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		return rw.Code == http.StatusConflict
+	}, testutil.WaitShort, time.Millisecond)
+
+	close(release)
+	firstResp := testutil.RequireReceive(ctx, t, firstDone)
+	require.Equal(t, http.StatusConflict, firstResp.Code)
+	cancelResp := testutil.RequireReceive(ctx, t, cancelDone)
+	require.False(t, cancelResp.Received)
+
+	// Later retries still get 409 Conflict and never re-run.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", strings.NewReader("retry"))
+	req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+	rw := httptest.NewRecorder()
+	r.ServeHTTP(rw, req)
+	require.Equal(t, http.StatusConflict, rw.Code)
+	require.EqualValues(t, 1, runs.Load())
+}
+
+func TestPostBodyDisconnectOnDetachedRouteCaches2xx(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+	var runs atomic.Int64
+	bodyRead := make(chan struct{}, 1)
+	release := make(chan struct{})
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/edit-files", func(rw http.ResponseWriter, req *http.Request) {
+		runs.Add(1)
+		body, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		bodyRead <- struct{}{}
+		<-release
+		// Detached context must still be alive after caller #1 disconnected.
+		require.NoError(t, req.Context().Err())
+		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "edited:" + string(body)})
+	})
+
+	chatID, id := uuid.New(), uuid.New()
+	caller1Ctx, cancelCaller1 := context.WithCancel(ctx)
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(caller1Ctx, http.MethodPost, "/api/v0/edit-files", strings.NewReader("payload"))
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		firstDone <- rw
+	}()
+
+	testutil.RequireReceive(ctx, t, bodyRead)
+	// Caller #1 disconnects after body upload completed.
+	cancelCaller1()
+	close(release)
+	testutil.RequireReceive(ctx, t, firstDone)
+
+	// Retry must receive the cached 200 OK without re-running.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/edit-files", strings.NewReader("payload"))
+	req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+	rw := httptest.NewRecorder()
+	r.ServeHTTP(rw, req)
+	require.Equal(t, http.StatusOK, rw.Code)
+	require.Equal(t, "edited:payload", message(t, rw.Body.Bytes()))
+	require.EqualValues(t, 1, runs.Load())
+}
+
+func TestDeterministic413And400AreCached(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+	var runs atomic.Int64
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/edit-files", func(rw http.ResponseWriter, req *http.Request) {
+		runs.Add(1)
+		var payload map[string]any
+		if !httpapi.ReadLimit(req.Context(), rw, req, 16, &payload) {
+			return
+		}
+		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "ok"})
+	})
+
+	chatID := uuid.New()
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantCode int
+	}{
+		{name: "Oversized413", body: `{"data":"0123456789abcdef0123456789"}`, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "Malformed400", body: `{"bad":`, wantCode: http.StatusBadRequest},
+	} {
+		id := uuid.New()
+		before := runs.Load()
+		for range 2 {
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/edit-files", strings.NewReader(tc.body))
+			req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+			req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+			rw := httptest.NewRecorder()
+			r.ServeHTTP(rw, req)
+			require.Equal(t, tc.wantCode, rw.Code, tc.name)
+		}
+		require.Equal(t, before+1, runs.Load(), tc.name)
+	}
+}
+
+func TestUnwrittenResponseNeverCaches200(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+	var runs atomic.Int64
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/desktop/action", func(_ http.ResponseWriter, req *http.Request) {
+		runs.Add(1)
+		<-req.Context().Done()
+		// Return early without calling WriteHeader or Write.
+	})
+
+	chatID, id := uuid.New(), uuid.New()
+	reqCtx, cancel := context.WithCancel(ctx)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/api/v0/desktop/action", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		done <- rw
+	}()
+	cancel()
+	testutil.RequireReceive(ctx, t, done)
+
+	// Retry must observe an explicit non-2xx JSON response, never empty 200.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/desktop/action", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+	rw := httptest.NewRecorder()
+	r.ServeHTTP(rw, req)
+	require.Equal(t, http.StatusConflict, rw.Code)
+	require.Contains(t, message(t, rw.Body.Bytes()), "canceled")
+	require.EqualValues(t, 1, runs.Load())
+}
+
+func TestRunningEntryNotEvictedAfterForgetAfter(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	s := newTestServer(t)
+	s.block = make(chan struct{})
+
+	chatID, longID := uuid.New(), uuid.New()
+	longDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { longDone <- s.do(ctx, "/run", chatID, longID) }()
+	testutil.RequireReceive(ctx, t, s.entered)
+
+	// Advance past forgetAfter (1h) and add another entry to trigger eviction sweep.
+	s.clock.Advance(time.Hour + time.Minute)
+	otherDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { otherDone <- s.do(ctx, "/run", chatID, uuid.New()) }()
+	testutil.RequireReceive(ctx, t, s.entered)
+
+	// A concurrent duplicate of longID must attach to the running entry, not start a 3rd run.
+	dupDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { dupDone <- s.do(ctx, "/run", chatID, longID) }()
+
+	close(s.block)
+	longResp := testutil.RequireReceive(ctx, t, longDone)
+	dupResp := testutil.RequireReceive(ctx, t, dupDone)
+	testutil.RequireReceive(ctx, t, otherDone)
+	require.Equal(t, longResp.Code, dupResp.Code)
+	require.Equal(t, longResp.Body.Bytes(), dupResp.Body.Bytes())
+	require.EqualValues(t, 2, s.runs.Load())
+}
+
+func TestHandleCancelCancelsDetachedHandler(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	var hookCalled atomic.Bool
+	table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {
+		hookCalled.Store(true)
+	})
+
+	started := make(chan struct{}, 1)
+	handlerCanceled := make(chan error, 1)
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/processes/start", func(rw http.ResponseWriter, req *http.Request) {
+		started <- struct{}{}
+		<-req.Context().Done()
+		handlerCanceled <- req.Context().Err()
+		httpapi.Write(context.WithoutCancel(req.Context()), rw, http.StatusConflict, codersdk.Response{Message: "stopped"})
+	})
+	r.Mount("/api/v0/tool-calls", table.Routes())
+
+	chatID, id := uuid.New(), uuid.New()
+	runDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/processes/start", nil)
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		runDone <- rw
+	}()
+
+	testutil.RequireReceive(ctx, t, started)
+
+	cancelReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/tool-calls/"+id.String()+"/cancel", nil)
+	cancelReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	cancelRW := httptest.NewRecorder()
+	r.ServeHTTP(cancelRW, cancelReq)
+
+	require.Equal(t, http.StatusOK, cancelRW.Code)
+	require.ErrorIs(t, testutil.RequireReceive(ctx, t, handlerCanceled), context.Canceled)
+	require.True(t, hookCalled.Load())
+	testutil.RequireReceive(ctx, t, runDone)
+}
+
+func TestNonDetachedRoutesCancelOnCallerDisconnect(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"/api/v0/mcp/call-tool", "/api/v0/desktop/action"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			ctx := testutil.Context(t, testutil.WaitShort)
+			clock := quartz.NewMock(t)
+			table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
+
+			started := make(chan struct{}, 1)
+			handlerErr := make(chan error, 1)
+			r := chi.NewRouter()
+			r.Use(agentchat.Middleware, table.Middleware)
+			r.Post(path, func(rw http.ResponseWriter, req *http.Request) {
+				started <- struct{}{}
+				<-req.Context().Done()
+				handlerErr <- req.Context().Err()
+				httpapi.Write(context.WithoutCancel(req.Context()), rw, http.StatusRequestTimeout, codersdk.Response{Message: "canceled"})
+			})
+
+			chatID, id := uuid.New(), uuid.New()
+			reqCtx, cancel := context.WithCancel(ctx)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, path, strings.NewReader(`{}`))
+				req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+				req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+				rw := httptest.NewRecorder()
+				r.ServeHTTP(rw, req)
+				done <- rw
+			}()
+
+			testutil.RequireReceive(ctx, t, started)
+			cancel()
+			require.True(t, errors.Is(testutil.RequireReceive(ctx, t, handlerErr), context.Canceled))
+			testutil.RequireReceive(ctx, t, done)
+
+			// Retry gets the cached failure (at-most-once: never replays).
+			retryReq := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(`{}`))
+			retryReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+			retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+			retryRW := httptest.NewRecorder()
+			r.ServeHTTP(retryRW, retryReq)
+			require.Equal(t, http.StatusRequestTimeout, retryRW.Code)
+		})
+	}
 }
