@@ -29,9 +29,9 @@ const (
 	toolCallCancelWriteTimeout = 60 * time.Second
 )
 
-// writeDeadlineForPath returns the extended write deadline duration for routes
-// whose handlers legitimately block longer than the agent HTTP server's default
-// 20s WriteTimeout.
+// writeDeadlineForPath returns the write deadline for routes whose handlers
+// legitimately block longer than the agent HTTP server's default 20s
+// WriteTimeout.
 func writeDeadlineForPath(path string) (time.Duration, bool) {
 	switch path {
 	case "/api/v0/mcp/call-tool":
@@ -45,8 +45,8 @@ func writeDeadlineForPath(path string) (time.Duration, bool) {
 	return 0, false
 }
 
-// writeDeadlineMiddleware extends response write deadlines before tool call
-// deduplication so both first requests and retries receive the real deadline.
+// writeDeadlineMiddleware extends response write deadlines for long-running
+// routes.
 func writeDeadlineMiddleware(logger slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {

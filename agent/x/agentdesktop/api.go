@@ -474,8 +474,7 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			// Context canceled; release the key on a detached timeout so the
-			// cleanup still runs after cancellation.
+			// Context canceled; release the key with a bounded detached timeout.
 			releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer releaseCancel()
 			if err := a.desktop.KeyUp(releaseCtx, *action.Text); err != nil {

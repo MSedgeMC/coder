@@ -72,9 +72,8 @@ func (t *Table) add(k key, e *entry) {
 }
 
 // shouldDetach reports whether a route should run with a context detached from
-// the first caller's request cancellation. Routes that block on long-running
-// desktop or MCP work without /tool-calls/{id}/cancel wiring keep the caller's
-// request context so cancellation stops them immediately.
+// the first caller's request context. Desktop and MCP routes keep the caller's
+// context so cancellation stops them directly.
 func shouldDetach(path string) bool {
 	if path == "/api/v0/desktop/action" || path == "/api/v0/mcp/call-tool" {
 		return false
@@ -171,8 +170,7 @@ func (t *Table) Middleware(next http.Handler) http.Handler {
 			if !found {
 				aborted, rec := t.run(k, e, next, r)
 				if aborted {
-					// Return the handler's error response (if any) to caller #1
-					// rather than looping to retry a broken body reader.
+					// Return the handler's error response rather than looping on a broken body reader.
 					if ctx.Err() != nil {
 						return
 					}
@@ -246,7 +244,6 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 		var resp workspacesdk.CancelToolCallResponse
 		dropEntry := false
 		if !finished {
-			// Handler panicked.
 			panicRec := newResponseRecorder()
 			httpapi.Write(runCtx, panicRec, http.StatusInternalServerError, codersdk.Response{
 				Message: "Tool call failed with an internal error. Its outcome is unknown.",
@@ -276,7 +273,7 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 		e.expiresAt = t.clock.Now().Add(forgetAfter)
 		if dropEntry {
 			if e.canceled {
-				// Keep canceled tombstone with Received: false so no later retry runs.
+				// Keep the canceled tombstone with Received: false so retries return 409.
 				e.resp = workspacesdk.CancelToolCallResponse{}
 			} else {
 				if t.entries[k] == e {

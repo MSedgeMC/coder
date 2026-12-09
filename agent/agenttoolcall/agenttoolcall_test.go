@@ -351,7 +351,7 @@ func TestMidBodyUploadDropAndWaiterRetry(t *testing.T) {
 		waiterDone <- rw
 	}()
 
-	// Let caller #1 fail mid-body; its entry must be dropped so waiter retries fresh.
+	// Let the first request fail mid-body; its entry must be dropped so the waiter runs fresh.
 	close(releaseFirst)
 	firstResp := testutil.RequireReceive(ctx, t, firstDone)
 	require.Equal(t, http.StatusBadRequest, firstResp.Code)
@@ -474,7 +474,7 @@ func TestPostBodyDisconnectOnDetachedRouteCaches2xx(t *testing.T) {
 		require.NoError(t, err)
 		bodyRead <- struct{}{}
 		<-release
-		// Detached context must still be alive after caller #1 disconnected.
+		// Detached context must still be alive after the first caller disconnects.
 		require.NoError(t, req.Context().Err())
 		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "edited:" + string(body)})
 	})
@@ -492,7 +492,7 @@ func TestPostBodyDisconnectOnDetachedRouteCaches2xx(t *testing.T) {
 	}()
 
 	testutil.RequireReceive(ctx, t, bodyRead)
-	// Caller #1 disconnects after body upload completed.
+	// First caller disconnects after uploading the body.
 	cancelCaller1()
 	close(release)
 	testutil.RequireReceive(ctx, t, firstDone)
@@ -578,7 +578,7 @@ func TestUnwrittenResponseNeverCaches200(t *testing.T) {
 	cancel()
 	testutil.RequireReceive(ctx, t, done)
 
-	// Retry must observe an explicit non-2xx JSON response, never empty 200.
+	// Retry must observe a non-2xx JSON response, never an empty 200.
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/desktop/action", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 	req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
@@ -600,13 +600,13 @@ func TestRunningEntryNotEvictedAfterForgetAfter(t *testing.T) {
 	go func() { longDone <- s.do(ctx, "/run", chatID, longID) }()
 	testutil.RequireReceive(ctx, t, s.entered)
 
-	// Advance past forgetAfter (1h) and add another entry to trigger eviction sweep.
+	// Advance past forgetAfter (1h) and add another entry to trigger eviction.
 	s.clock.Advance(time.Hour + time.Minute)
 	otherDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() { otherDone <- s.do(ctx, "/run", chatID, uuid.New()) }()
 	testutil.RequireReceive(ctx, t, s.entered)
 
-	// A concurrent duplicate of longID must attach to the running entry, not start a 3rd run.
+	// A concurrent duplicate of longID must wait on the running entry rather than start a third run.
 	dupDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() { dupDone <- s.do(ctx, "/run", chatID, longID) }()
 
@@ -701,7 +701,7 @@ func TestNonDetachedRoutesCancelOnCallerDisconnect(t *testing.T) {
 			require.True(t, errors.Is(testutil.RequireReceive(ctx, t, handlerErr), context.Canceled))
 			testutil.RequireReceive(ctx, t, done)
 
-			// Retry gets the cached failure (at-most-once: never replays).
+			// Retry receives the cached failure without re-running the handler.
 			retryReq := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(`{}`))
 			retryReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 			retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())

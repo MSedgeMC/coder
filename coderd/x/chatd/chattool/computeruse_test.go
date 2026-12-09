@@ -1925,7 +1925,7 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		}
 		require.NotEqual(t, calls[0].id, calls[1].id)
 		require.NotEqual(t, calls[1].id, calls[2].id)
-		// Trailing screenshot strips ToolCallID so it is never cached in agent RAM.
+		// Trailing screenshot strips ToolCallID so it is not cached by the agent.
 		require.Equal(t, "screenshot", calls[3].action)
 		require.False(t, calls[3].hasID)
 	})
@@ -1991,7 +1991,7 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 					ctxErr: ctx.Err(),
 					hasDL:  hasDL,
 				})
-				// Fail the drag move after mouse_down and cancel caller ctx to prove
+				// Fail the drag move after mouse_down and cancel caller ctx to verify
 				// cleanup runs with a detached timeout context and distinct sub-ID.
 				if action.Action == "mouse_move" && len(calls) == 3 {
 					cancel()
