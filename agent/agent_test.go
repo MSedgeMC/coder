@@ -5010,6 +5010,45 @@ func TestAgent_ToolCall(t *testing.T) {
 	}
 }
 
+// TestAgent_SignalProcessReplayAfterExit verifies that retrying SignalProcess
+// with the same tool call ID returns the cached 200 OK even after the signaled
+// process has exited (rather than returning 409 "Process is not running").
+func TestAgent_SignalProcessReplayAfterExit(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitLong)
+	//nolint:dogsled
+	conn, _, _, _, _ := setupAgent(t, agentsdk.Manifest{}, 0)
+	conn.SetExtraHeaders(http.Header{workspacesdk.CoderChatIDHeader: {uuid.NewString()}})
+
+	startResp, err := conn.StartProcess(ctx, workspacesdk.StartProcessRequest{
+		Command:    "sleep 300",
+		Background: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = conn.SignalProcess(context.Background(), startResp.ID, "kill")
+	})
+
+	sigToolID := uuid.New()
+	sigCtx := workspacesdk.WithToolCallID(ctx, sigToolID)
+	require.NoError(t, conn.SignalProcess(sigCtx, startResp.ID, "kill"))
+
+	// Wait for the process to exit so a fresh (non-deduped) signal would fail with 409.
+	out, err := conn.ProcessOutput(ctx, startResp.ID, &workspacesdk.ProcessOutputOptions{Wait: true})
+	require.NoError(t, err)
+	require.False(t, out.Running)
+
+	// A new tool call ID targeting the already-exited process gets 409 Conflict.
+	err = conn.SignalProcess(workspacesdk.WithToolCallID(ctx, uuid.New()), startResp.ID, "kill")
+	var sdkErr *codersdk.Error
+	require.ErrorAs(t, err, &sdkErr)
+	require.Equal(t, http.StatusConflict, sdkErr.StatusCode())
+
+	// Retrying with the original tool call ID returns the cached 200 OK.
+	require.NoError(t, conn.SignalProcess(sigCtx, startResp.ID, "kill"))
+}
+
 // TestAgent_ToolCallOtherChat checks that two chats using the same tool
 // call ID get separate processes and cancels.
 func TestAgent_ToolCallOtherChat(t *testing.T) {

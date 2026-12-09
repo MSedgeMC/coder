@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -29,18 +30,49 @@ const (
 	toolCallCancelWriteTimeout = 60 * time.Second
 )
 
+// shouldDetachToolCall reports whether r should run with a context detached
+// from the first caller's request cancellation. Only short/atomic and
+// cancel-wired POST routes are opted in; long-blocking routes such as desktop
+// actions and workspace MCP calls keep the caller's request context so
+// cancellation stops them immediately.
+func shouldDetachToolCall(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	clean := path.Clean(r.URL.Path)
+	switch clean {
+	case "/api/v0/write-file",
+		"/api/v0/edit-files",
+		"/api/v0/processes/start",
+		"/api/v0/acp/sessions":
+		return true
+	}
+	if strings.HasPrefix(clean, "/api/v0/acp/sessions/") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(clean, "/api/v0/processes/"); ok {
+		if id, ok := strings.CutSuffix(rest, "/signal"); ok && id != "" && !strings.Contains(id, "/") {
+			return true
+		}
+	}
+	return false
+}
+
 // writeDeadlineForPath returns the write deadline for routes whose handlers
 // legitimately block longer than the agent HTTP server's default 20s
 // WriteTimeout.
-func writeDeadlineForPath(path string) (time.Duration, bool) {
-	switch path {
+func writeDeadlineForPath(rawPath string) (time.Duration, bool) {
+	clean := path.Clean(rawPath)
+	switch clean {
 	case "/api/v0/mcp/call-tool":
 		return mcpCallToolWriteTimeout, true
 	case "/api/v0/desktop/action":
 		return desktopActionWriteTimeout, true
 	}
-	if strings.HasPrefix(path, "/api/v0/tool-calls/") && strings.HasSuffix(path, "/cancel") {
-		return toolCallCancelWriteTimeout, true
+	if rest, ok := strings.CutPrefix(clean, "/api/v0/tool-calls/"); ok {
+		if id, ok := strings.CutSuffix(rest, "/cancel"); ok && id != "" && !strings.Contains(id, "/") {
+			return toolCallCancelWriteTimeout, true
+		}
 	}
 	return 0, false
 }
