@@ -231,11 +231,7 @@ func (t *Table) Middleware(next http.Handler) http.Handler {
 						return
 					}
 					if rec.wroteHeader {
-						if ct := rec.header.Get("Content-Type"); ct != "" {
-							rw.Header().Set("Content-Type", ct)
-						}
-						rw.WriteHeader(rec.status)
-						_, _ = rw.Write(rec.body.Bytes())
+						writeSavedResponse(rw, rec.header.Get("Content-Type"), rec.status, rec.body.Bytes())
 						return
 					}
 					httpapi.Write(ctx, rw, http.StatusBadRequest, codersdk.Response{
@@ -247,11 +243,7 @@ func (t *Table) Middleware(next http.Handler) http.Handler {
 					if ctx.Err() != nil {
 						return
 					}
-					if firstResp.ContentType != "" {
-						rw.Header().Set("Content-Type", firstResp.ContentType)
-					}
-					rw.WriteHeader(firstResp.Status)
-					_, _ = rw.Write(firstResp.Body)
+					writeSavedResponse(rw, firstResp.ContentType, firstResp.Status, firstResp.Body)
 					return
 				}
 			}
@@ -276,17 +268,22 @@ func (t *Table) Middleware(next http.Handler) http.Handler {
 				})
 				return
 			}
-			if resp.ContentType != "" {
-				rw.Header().Set("Content-Type", resp.ContentType)
-			}
-			rw.WriteHeader(resp.Status)
-			_, _ = rw.Write(resp.Body)
+			writeSavedResponse(rw, resp.ContentType, resp.Status, resp.Body)
 			return
 		}
 	})
 }
 
-func (t *Table) syntheticResponse(ctx context.Context, status int, msg string) workspacesdk.CancelToolCallResponse {
+func writeSavedResponse(rw http.ResponseWriter, contentType string, status int, body []byte) {
+	if contentType != "" {
+		rw.Header().Set("Content-Type", contentType)
+	}
+	rw.WriteHeader(status)
+	//nolint:errcheck // The status header is already committed; nothing to report if the peer disconnected.
+	_, _ = rw.Write(body)
+}
+
+func syntheticResponse(ctx context.Context, status int, msg string) workspacesdk.CancelToolCallResponse {
 	rec := newResponseRecorder()
 	httpapi.Write(context.WithoutCancel(ctx), rec, status, codersdk.Response{
 		Message: msg,
@@ -339,19 +336,20 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 	defer func() {
 		var resp workspacesdk.CancelToolCallResponse
 		dropEntry := false
-		if !finished {
-			resp = t.syntheticResponse(runCtx, http.StatusInternalServerError,
+		switch {
+		case !finished:
+			resp = syntheticResponse(runCtx, http.StatusInternalServerError,
 				"Tool call failed with an internal error. Its outcome is unknown.")
-		} else if bodyTracker != nil && bodyTracker.readErr != nil && (!rec.wroteHeader || rec.status >= http.StatusBadRequest) {
+		case bodyTracker != nil && bodyTracker.readErr != nil && (!rec.wroteHeader || rec.status >= http.StatusBadRequest):
 			dropEntry = true
-		} else if !rec.wroteHeader {
+		case !rec.wroteHeader:
 			if runCtx.Err() != nil {
-				resp = t.syntheticResponse(runCtx, http.StatusConflict, "Tool call was canceled.")
+				resp = syntheticResponse(runCtx, http.StatusConflict, "Tool call was canceled.")
 			} else {
-				resp = t.syntheticResponse(runCtx, http.StatusInternalServerError,
+				resp = syntheticResponse(runCtx, http.StatusInternalServerError,
 					"Tool call returned without writing a response. Its outcome is unknown.")
 			}
-		} else {
+		default:
 			resp = rec.savedResponse()
 		}
 
@@ -377,7 +375,7 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 				// a compact terminal receipt so repeats never re-execute the
 				// call and agent memory stays bounded.
 				firstResp = resp
-				cachedResp = t.syntheticResponse(runCtx, http.StatusConflict,
+				cachedResp = syntheticResponse(runCtx, http.StatusConflict,
 					"Tool call completed, but its response was too large to retain for replay.")
 			}
 			e.resp = cachedResp

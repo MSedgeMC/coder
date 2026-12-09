@@ -90,16 +90,20 @@ func TestPreStartCancelShortCircuitsHandler(t *testing.T) {
 
 	testutil.RequireReceive(ctx, t, beforeRunEntered)
 
-	cancelDone := make(chan workspacesdk.CancelToolCallResponse, 1)
+	type cancelResult struct {
+		status int
+		resp   workspacesdk.CancelToolCallResponse
+		err    error
+	}
+	cancelDone := make(chan cancelResult, 1)
 	go func() {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/tool-calls/"+id.String()+"/cancel", nil)
 		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 		rw := httptest.NewRecorder()
 		r.ServeHTTP(rw, req)
-		require.Equal(t, http.StatusOK, rw.Code)
 		var resp workspacesdk.CancelToolCallResponse
-		require.NoError(t, json.NewDecoder(rw.Body).Decode(&resp))
-		cancelDone <- resp
+		err := json.NewDecoder(rw.Body).Decode(&resp)
+		cancelDone <- cancelResult{status: rw.Code, resp: resp, err: err}
 	}()
 
 	// Wait until handleCancel has marked e.canceled before releasing run().
@@ -108,8 +112,10 @@ func TestPreStartCancelShortCircuitsHandler(t *testing.T) {
 
 	firstResp := testutil.RequireReceive(ctx, t, firstDone)
 	require.Equal(t, http.StatusConflict, firstResp.Code)
-	cancelResp := testutil.RequireReceive(ctx, t, cancelDone)
-	require.False(t, cancelResp.Received)
+	cancelRes := testutil.RequireReceive(ctx, t, cancelDone)
+	require.Equal(t, http.StatusOK, cancelRes.status)
+	require.NoError(t, cancelRes.err)
+	require.False(t, cancelRes.resp.Received)
 	require.Zero(t, handlerRuns.Load(), "handler must not run when canceled before start")
 	require.EqualValues(t, 1, cancelHookCalls.Load())
 }
@@ -315,16 +321,20 @@ func TestMidBodyUploadWithConcurrentCancelDeterministic(t *testing.T) {
 
 	testutil.RequireReceive(ctx, t, started)
 
-	cancelDone := make(chan workspacesdk.CancelToolCallResponse, 1)
+	type cancelResult struct {
+		status int
+		resp   workspacesdk.CancelToolCallResponse
+		err    error
+	}
+	cancelDone := make(chan cancelResult, 1)
 	go func() {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/tool-calls/"+id.String()+"/cancel", nil)
 		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 		rw := httptest.NewRecorder()
 		r.ServeHTTP(rw, req)
-		require.Equal(t, http.StatusOK, rw.Code)
 		var resp workspacesdk.CancelToolCallResponse
-		require.NoError(t, json.NewDecoder(rw.Body).Decode(&resp))
-		cancelDone <- resp
+		err := json.NewDecoder(rw.Body).Decode(&resp)
+		cancelDone <- cancelResult{status: rw.Code, resp: resp, err: err}
 	}()
 
 	// Wait deterministically for handleCancel to mark e.canceled before letting the upload fail.
@@ -333,8 +343,10 @@ func TestMidBodyUploadWithConcurrentCancelDeterministic(t *testing.T) {
 
 	firstResp := testutil.RequireReceive(ctx, t, firstDone)
 	require.Equal(t, http.StatusConflict, firstResp.Code)
-	cancelResp := testutil.RequireReceive(ctx, t, cancelDone)
-	require.False(t, cancelResp.Received)
+	cancelRes := testutil.RequireReceive(ctx, t, cancelDone)
+	require.Equal(t, http.StatusOK, cancelRes.status)
+	require.NoError(t, cancelRes.err)
+	require.False(t, cancelRes.resp.Received)
 
 	// Later retries still get 409 Conflict and never re-run.
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/write-file", strings.NewReader("retry"))

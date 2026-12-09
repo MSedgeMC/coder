@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,11 +16,23 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
 	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/agent/agentchat"
+	"github.com/coder/coder/v2/agent/agentcontextconfig"
+	"github.com/coder/coder/v2/agent/agentexec"
+	"github.com/coder/coder/v2/agent/agentfiles"
+	"github.com/coder/coder/v2/agent/agentgit"
+	"github.com/coder/coder/v2/agent/agentpreview"
+	"github.com/coder/coder/v2/agent/agentproc"
 	"github.com/coder/coder/v2/agent/agenttoolcall"
+	"github.com/coder/coder/v2/agent/x/agentacp"
+	"github.com/coder/coder/v2/agent/x/agentdesktop"
+	"github.com/coder/coder/v2/agent/x/agentmcp"
 	"github.com/coder/coder/v2/coderd/httpapi"
 	"github.com/coder/coder/v2/coderd/tracing"
 	"github.com/coder/coder/v2/codersdk"
@@ -25,6 +40,15 @@ import (
 	"github.com/coder/coder/v2/testutil"
 	"github.com/coder/quartz"
 )
+
+func waitWallDelay(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
 
 func TestShouldDetachToolCallAllowlist(t *testing.T) {
 	t.Parallel()
@@ -111,7 +135,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "desktop-ok"})
 	})
 	r.Post("/api/v0/slow-default", func(rw http.ResponseWriter, req *http.Request) {
-		time.Sleep(handlerDelay)
+		waitWallDelay(req.Context(), handlerDelay)
 		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: "slow-default"})
 	})
 	r.Post("/api/v0/write-file", func(rw http.ResponseWriter, req *http.Request) {
@@ -184,6 +208,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			id := uuid.New()
 			type result struct {
 				status int
@@ -219,7 +244,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 			}()
 
 			// Hold both requests past serverWriteTimeout before releasing.
-			time.Sleep(handlerDelay)
+			waitWallDelay(ctx, handlerDelay)
 			tc.release()
 
 			for _, ch := range []chan result{firstCh, retryCh} {
@@ -234,6 +259,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 
 	// /api/v0/tool-calls/{id}/cancel waiting on an in-flight call past serverWriteTimeout succeeds.
 	t.Run("cancel", func(t *testing.T) {
+		t.Parallel()
 		id := uuid.New()
 		go func() {
 			//nolint:bodyclose // Response may fail due to write timeout on write-file; we check cancel.
@@ -244,36 +270,354 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 		}()
 		testutil.RequireReceive(ctx, t, writeFileEntered)
 
-		cancelCh := make(chan workspacesdk.CancelToolCallResponse, 1)
-		cancelErrCh := make(chan error, 1)
+		type cancelResult struct {
+			status int
+			resp   workspacesdk.CancelToolCallResponse
+			err    error
+		}
+		cancelCh := make(chan cancelResult, 1)
 		go func() {
 			res, err := doPost("/api/v0/tool-calls/"+id.String()+"/cancel", uuid.Nil)
 			if err != nil {
-				cancelErrCh <- err
+				cancelCh <- cancelResult{err: err}
 				return
 			}
 			defer res.Body.Close()
-			require.Equal(t, http.StatusOK, res.StatusCode)
 			var cancelResp workspacesdk.CancelToolCallResponse
-			if err := json.NewDecoder(res.Body).Decode(&cancelResp); err != nil {
-				cancelErrCh <- err
-				return
-			}
-			cancelCh <- cancelResp
+			err = json.NewDecoder(res.Body).Decode(&cancelResp)
+			cancelCh <- cancelResult{status: res.StatusCode, resp: cancelResp, err: err}
 		}()
 
 		// Hold write-file past serverWriteTimeout so cancel must rely on its extended deadline.
-		time.Sleep(handlerDelay)
+		waitWallDelay(ctx, handlerDelay)
 		writeOnce.Do(func() { close(writeFileRelease) })
 
-		select {
-		case err := <-cancelErrCh:
-			require.NoError(t, err)
-		case cancelResp := <-cancelCh:
-			require.True(t, cancelResp.Received)
-			require.Equal(t, http.StatusOK, cancelResp.Status)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
+		got := testutil.RequireReceive(ctx, t, cancelCh)
+		require.NoError(t, got.err)
+		require.Equal(t, http.StatusOK, got.status)
+		require.True(t, got.resp.Received)
+		require.Equal(t, http.StatusOK, got.resp.Status)
 	})
+}
+
+// stubDesktop is a minimal agentdesktop.Desktop for exercising production
+// agent.apiHandler wiring over real TCP.
+type stubDesktop struct {
+	onClick func(ctx context.Context) error
+}
+
+func (*stubDesktop) Start(context.Context) (agentdesktop.DisplayConfig, error) {
+	return agentdesktop.DisplayConfig{Width: 1280, Height: 720}, nil
+}
+
+func (*stubDesktop) VNCConn(context.Context) (net.Conn, error) {
+	return nil, agentdesktop.ErrDesktopClosed
+}
+func (*stubDesktop) Screenshot(context.Context, agentdesktop.ScreenshotOptions) (agentdesktop.ScreenshotResult, error) {
+	return agentdesktop.ScreenshotResult{}, nil
+}
+func (*stubDesktop) Move(context.Context, int, int) error { return nil }
+func (s *stubDesktop) Click(ctx context.Context, _, _ int, _ agentdesktop.MouseButton) error {
+	if s.onClick != nil {
+		return s.onClick(ctx)
+	}
+	return nil
+}
+func (*stubDesktop) DoubleClick(context.Context, int, int, agentdesktop.MouseButton) error {
+	return nil
+}
+func (*stubDesktop) ButtonDown(context.Context, agentdesktop.MouseButton) error { return nil }
+func (*stubDesktop) ButtonUp(context.Context, agentdesktop.MouseButton) error   { return nil }
+func (*stubDesktop) Scroll(context.Context, int, int, int, int) error           { return nil }
+func (*stubDesktop) Drag(context.Context, int, int, int, int) error             { return nil }
+func (*stubDesktop) KeyPress(context.Context, string) error                     { return nil }
+func (*stubDesktop) KeyDown(context.Context, string) error                      { return nil }
+func (*stubDesktop) KeyUp(context.Context, string) error                        { return nil }
+func (*stubDesktop) Type(context.Context, string) error                         { return nil }
+func (*stubDesktop) CursorPosition(context.Context) (x, y int, err error)       { return 0, 0, nil }
+func (*stubDesktop) RecordActivity()                                            {}
+func (*stubDesktop) StartRecording(context.Context, string) error               { return nil }
+func (*stubDesktop) StopRecording(context.Context, string) (*agentdesktop.RecordingArtifact, error) {
+	return nil, agentdesktop.ErrUnknownRecording
+}
+func (*stubDesktop) Close() error { return nil }
+
+// TestAPIHandler_ProductionMiddlewareWiring exercises agent.apiHandler directly
+// over a real TCP server with a short WriteTimeout so regressions in production
+// middleware ordering, write-deadline coverage, or WithDetach wiring fail here.
+func TestAPIHandler_ProductionMiddlewareWiring(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitLong)
+	logger := slogtest.Make(t, nil)
+	clock := quartz.NewReal()
+
+	const (
+		serverWriteTimeout = 80 * time.Millisecond
+		handlerDelay       = 200 * time.Millisecond
+	)
+
+	// Start a real streamable HTTP MCP server whose tool waits past serverWriteTimeout.
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "slow", Version: "1.0.0"}, nil)
+	mcpSrv.AddTool(&mcp.Tool{
+		Name:        "slow",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(toolCtx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		waitWallDelay(toolCtx, handlerDelay)
+		if err := toolCtx.Err(); err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "mcp-slow-ok"}},
+		}, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil))
+	t.Cleanup(mcpHTTP.Close)
+
+	mcpCfgPath := filepath.Join(t.TempDir(), "mcp.json")
+	cfgBytes, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"slow": map[string]any{
+				"type": "http",
+				"url":  mcpHTTP.URL,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(mcpCfgPath, cfgBytes, 0o600))
+
+	mcpMgr := agentmcp.NewManager(ctx, logger.Named("mcp"), agentexec.DefaultExecer, nil, nil, nil, nil)
+	t.Cleanup(func() { _ = mcpMgr.Close() })
+	require.NoError(t, mcpMgr.Reload(ctx, []string{mcpCfgPath}))
+
+	desktopEntered := make(chan struct{}, 4)
+	desktopCtxErr := make(chan error, 2)
+	desktopMode := atomic.Int32{} // 0: wait handlerDelay & succeed; 1: block until ctx.Done(); 2: wait handlerDelay ignoring cancel
+	desktop := &stubDesktop{
+		onClick: func(clickCtx context.Context) error {
+			desktopEntered <- struct{}{}
+			switch desktopMode.Load() {
+			case 1:
+				<-clickCtx.Done()
+				desktopCtxErr <- clickCtx.Err()
+				return clickCtx.Err()
+			case 2:
+				waitWallDelay(ctx, handlerDelay)
+				return nil
+			default:
+				waitWallDelay(clickCtx, handlerDelay)
+				return clickCtx.Err()
+			}
+		},
+	}
+
+	fs := afero.NewMemMapFs()
+	pathStore := agentgit.NewPathStore()
+	procAPI := agentproc.NewAPI(logger.Named("processes"), agentexec.DefaultExecer, fs, pathStore, nil, nil, nil)
+	acpMgr := agentacp.NewManager(ctx, agentacp.Options{
+		Logger:     logger.Named("acp"),
+		Clock:      clock,
+		Execer:     agentexec.DefaultExecer,
+		Filesystem: fs,
+	})
+	t.Cleanup(func() { _ = acpMgr.Close() })
+
+	a := &agent{
+		logger:             logger,
+		clock:              clock,
+		prometheusRegistry: prometheus.NewRegistry(),
+		filesAPI:           agentfiles.NewAPI(logger.Named("files"), fs, pathStore),
+		gitAPI:             agentgit.NewAPI(logger.Named("git"), pathStore),
+		processAPI:         procAPI,
+		previewAPI:         agentpreview.NewAPI(),
+		toolCalls:          agenttoolcall.New(ctx, clock, procAPI.CancelToolCall, agenttoolcall.WithDetach(shouldDetachToolCall)),
+		desktopAPI:         agentdesktop.NewAPI(logger.Named("desktop"), desktop, clock),
+		mcpManager:         mcpMgr,
+		mcpAPI:             agentmcp.NewAPI(mcpMgr),
+		acpManager:         acpMgr,
+		acpAPI:             agentacp.NewAPI(acpMgr),
+		contextConfigAPI:   agentcontextconfig.NewAPI(nil, agentcontextconfig.Config{}),
+	}
+
+	upgrader := &httpUpgrader{}
+	srv := httptest.NewUnstartedServer(a.apiHandler(upgrader))
+	srv.Config.ReadHeaderTimeout = testutil.WaitShort
+	srv.Config.WriteTimeout = serverWriteTimeout
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	client := &http.Client{Timeout: testutil.WaitShort}
+	chatID := uuid.New()
+
+	// 1. Real /api/v0/mcp/call-tool exceeds serverWriteTimeout and succeeds via writeDeadlineMiddleware.
+	mcpBody, err := json.Marshal(workspacesdk.CallMCPToolRequest{ToolName: "slow__slow"})
+	require.NoError(t, err)
+	mcpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v0/mcp/call-tool", strings.NewReader(string(mcpBody)))
+	require.NoError(t, err)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	mcpReq.Header.Set(workspacesdk.CoderToolCallIDHeader, uuid.NewString())
+	mcpRes, err := client.Do(mcpReq)
+	require.NoError(t, err)
+	defer mcpRes.Body.Close()
+	require.Equal(t, http.StatusOK, mcpRes.StatusCode)
+	var mcpResp workspacesdk.CallMCPToolResponse
+	require.NoError(t, json.NewDecoder(mcpRes.Body).Decode(&mcpResp))
+	require.Len(t, mcpResp.Content, 1)
+	require.Equal(t, "mcp-slow-ok", mcpResp.Content[0].Text)
+
+	// 2. Real /api/v0/desktop/action exceeds serverWriteTimeout and succeeds via writeDeadlineMiddleware.
+	clickBody := `{"action":"left_click","coordinate":[10,20]}`
+	desktopReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v0/desktop/action", strings.NewReader(clickBody))
+	require.NoError(t, err)
+	desktopReq.Header.Set("Content-Type", "application/json")
+	desktopReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	desktopReq.Header.Set(workspacesdk.CoderToolCallIDHeader, uuid.NewString())
+	desktopRes, err := client.Do(desktopReq)
+	require.NoError(t, err)
+	defer desktopRes.Body.Close()
+	require.Equal(t, http.StatusOK, desktopRes.StatusCode)
+	testutil.RequireReceive(ctx, t, desktopEntered)
+
+	// 3. Real /api/v0/desktop/action is NOT detached: canceling caller #1 cancels Click immediately.
+	desktopMode.Store(1)
+	cancelCtx, cancelDesktop := context.WithCancel(ctx)
+	desktopErrCh := make(chan error, 1)
+	go func() {
+		req, reqErr := http.NewRequestWithContext(cancelCtx, http.MethodPost, srv.URL+"/api/v0/desktop/action", strings.NewReader(clickBody))
+		if reqErr != nil {
+			desktopErrCh <- reqErr
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, uuid.NewString())
+		//nolint:bodyclose // Request is canceled before response arrives.
+		res, doErr := client.Do(req)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		desktopErrCh <- doErr
+	}()
+	testutil.RequireReceive(ctx, t, desktopEntered)
+	cancelDesktop()
+	require.ErrorIs(t, testutil.RequireReceive(ctx, t, desktopCtxErr), context.Canceled)
+	require.Error(t, testutil.RequireReceive(ctx, t, desktopErrCh))
+
+	// 4. Real /api/v0/tool-calls/{id}/cancel extends write deadline when waiting on an in-flight call.
+	// Use a desktop click that ignores ctx.Done() until handlerDelay passes so
+	// cancel must genuinely block longer than serverWriteTimeout.
+	desktopMode.Store(2)
+	cancelTargetID := uuid.New()
+	inFlightDone := make(chan error, 1)
+	go func() {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v0/desktop/action", strings.NewReader(clickBody))
+		if reqErr != nil {
+			inFlightDone <- reqErr
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, cancelTargetID.String())
+		//nolint:bodyclose // Closed immediately below.
+		res, doErr := client.Do(req)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		inFlightDone <- doErr
+	}()
+	testutil.RequireReceive(ctx, t, desktopEntered)
+	cancelReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v0/tool-calls/"+cancelTargetID.String()+"/cancel", nil)
+	require.NoError(t, err)
+	cancelReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	cancelRes, err := client.Do(cancelReq)
+	require.NoError(t, err)
+	defer cancelRes.Body.Close()
+	require.Equal(t, http.StatusOK, cancelRes.StatusCode)
+	require.NoError(t, testutil.RequireReceive(ctx, t, inFlightDone))
+
+	// 5. Real /api/v0/edit-files IS detached: if caller #1 disconnects after
+	// sending the body while the handler is blocked, the production WithDetach
+	// wiring lets the edit finish and cache 200 OK for retry.
+	editPath := filepath.Join(t.TempDir(), "detached-edit.txt")
+	require.NoError(t, afero.WriteFile(fs, editPath, []byte("before"), 0o600))
+	editFS := &blockingRenameFs{
+		Fs:      fs,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(editFS.close)
+	a.filesAPI = agentfiles.NewAPI(logger.Named("files"), editFS, pathStore)
+	editSrv := httptest.NewUnstartedServer(a.apiHandler(upgrader))
+	editSrv.Config.ReadHeaderTimeout = testutil.WaitShort
+	editSrv.Config.WriteTimeout = serverWriteTimeout
+	editSrv.Start()
+	t.Cleanup(editSrv.Close)
+
+	editToolID := uuid.New()
+	editPayload, err := json.Marshal(workspacesdk.FileEditRequest{
+		Files: []workspacesdk.FileEdits{{
+			Path:  editPath,
+			Edits: []workspacesdk.FileEdit{{OldText: "before", NewText: "after"}},
+		}},
+	})
+	require.NoError(t, err)
+	editCancelCtx, cancelEdit := context.WithCancel(ctx)
+	editDone := make(chan error, 1)
+	go func() {
+		req, reqErr := http.NewRequestWithContext(editCancelCtx, http.MethodPost, editSrv.URL+"/api/v0/edit-files", strings.NewReader(string(editPayload)))
+		if reqErr != nil {
+			editDone <- reqErr
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, editToolID.String())
+		//nolint:bodyclose // Request is canceled before response arrives.
+		res, doErr := client.Do(req)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		editDone <- doErr
+	}()
+	testutil.RequireReceive(ctx, t, editFS.entered)
+	cancelEdit()
+	require.Error(t, testutil.RequireReceive(ctx, t, editDone))
+	editFS.close()
+
+	// Retry with the same tool call ID receives the cached 200 OK without re-applying.
+	retryReq, err := http.NewRequestWithContext(ctx, http.MethodPost, editSrv.URL+"/api/v0/edit-files", strings.NewReader(string(editPayload)))
+	require.NoError(t, err)
+	retryReq.Header.Set("Content-Type", "application/json")
+	retryReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+	retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, editToolID.String())
+	retryRes, err := client.Do(retryReq)
+	require.NoError(t, err)
+	defer retryRes.Body.Close()
+	require.Equal(t, http.StatusOK, retryRes.StatusCode)
+	gotBytes, err := afero.ReadFile(fs, editPath)
+	require.NoError(t, err)
+	require.Equal(t, "after", string(gotBytes))
+}
+
+// blockingRenameFs pauses the first Rename so tests can cancel caller #1 after
+// body upload and verify detached completion in production apiHandler wiring.
+type blockingRenameFs struct {
+	afero.Fs
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	hit     atomic.Bool
+}
+
+func (b *blockingRenameFs) close() {
+	b.once.Do(func() { close(b.release) })
+}
+
+func (b *blockingRenameFs) Rename(oldname, newname string) error {
+	if b.hit.CompareAndSwap(false, true) {
+		b.entered <- struct{}{}
+		<-b.release
+	}
+	return b.Fs.Rename(oldname, newname)
 }

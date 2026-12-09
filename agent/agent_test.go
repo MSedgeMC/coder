@@ -5017,7 +5017,7 @@ func TestAgent_SignalProcessReplayAfterExit(t *testing.T) {
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitLong)
-	//nolint:dogsled
+	//nolint:dogsled // Test only needs the agent connection.
 	conn, _, _, _, _ := setupAgent(t, agentsdk.Manifest{}, 0)
 	conn.SetExtraHeaders(http.Header{workspacesdk.CoderChatIDHeader: {uuid.NewString()}})
 
