@@ -738,8 +738,11 @@ func TestToolCallJournal_OwnedInterruptProjectsReceiptsAndTombstones(t *testing.
 	seedRow("call-exec", "execute", t0, nil, time.Time{})
 
 	interruptedAt := t0.Add(10 * time.Second)
-	canceled := map[string]fantasy.ToolResponse{
-		"call-exec": fantasy.NewTextResponse(`{"canceled":true,"output":"partial"}`),
+	canceled := map[string]chatstate.AgentCancelResult{
+		"call-exec": {
+			Response: fantasy.NewTextResponse(`{"canceled":true,"output":"partial"}`),
+			Received: true,
+		},
 	}
 
 	msgs, err := committedPendingLocalToolCancellationMessages(
@@ -1485,16 +1488,23 @@ func TestToolCallJournal_CompleteCASMissWinnerAndFenceLost(t *testing.T) {
 	}
 	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
 
-	// Case 1: Complete CAS-miss where a second worker already completed the row -> returns winner's result.
+	// Case 1: Complete CAS-miss where a second worker already completed the row
+	// -> returns winner's result AND bills winner's (StartedAt, CompletedAt) window.
 	t.Run("CompleteCASMissReplaysWinner", func(t *testing.T) {
 		t.Parallel()
 		subCtx := testutil.Context(t, testutil.WaitShort)
 		winCalls := calls[:1]
-		journal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+		clk := quartz.NewMock(t)
+		localStart := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		clk.Set(localStart)
+		winnerStart := localStart.Add(5 * time.Second)
+		winnerEnd := localStart.Add(8 * time.Second)
+
+		journal := newDBToolCallJournal(env.db, clk, testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
 		tool := &journalTestMCPTool{
 			name: "read_file",
 			run: func(runCtx context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-				// Simulate another worker winning the CAS before this worker finishes.
+				// Simulate another worker winning the CAS with distinct billing timestamps.
 				encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
 					Version:  chatprompt.ToolCallRecordVersion,
 					Response: fantasy.NewTextResponse(`{"winner":"pod-b"}`),
@@ -1503,12 +1513,13 @@ func TestToolCallJournal_CompleteCASMissWinnerAndFenceLost(t *testing.T) {
 				n, err := env.db.CompleteChatToolCall(runCtx, database.CompleteChatToolCallParams{
 					Status:      database.ChatToolCallStatusCompleted,
 					Result:      json.RawMessage(encoded),
-					StartedAt:   time.Now().UTC(),
-					CompletedAt: time.Now().UTC(),
+					StartedAt:   winnerStart,
+					CompletedAt: winnerEnd,
 					ID:          ids["call-win"],
 				})
 				require.NoError(t, err)
 				require.Equal(t, int64(1), n)
+				clk.Advance(20 * time.Second)
 				return fantasy.NewTextResponse(`{"winner":"pod-a-stale"}`), nil
 			},
 		}
@@ -1517,7 +1528,7 @@ func TestToolCallJournal_CompleteCASMissWinnerAndFenceLost(t *testing.T) {
 			ToolCalls: winCalls,
 			Journal:   journal,
 			Logger:    testutil.Logger(t),
-			Clock:     quartz.NewReal(),
+			Clock:     clk,
 		})
 		require.NoError(t, err)
 		require.Len(t, step.Content, 1)
@@ -1526,6 +1537,7 @@ func TestToolCallJournal_CompleteCASMissWinnerAndFenceLost(t *testing.T) {
 		txt, isTxt := tr.Result.(fantasy.ToolResultOutputContentText)
 		require.True(t, isTxt)
 		require.JSONEq(t, `{"winner":"pod-b"}`, txt.Text)
+		require.Equal(t, 3*time.Second, step.BatchRuntime, "CAS-miss replay must bill winner's [StartedAt, CompletedAt] window (3s), not local runner's 20s")
 	})
 
 	// Case 2: Complete CAS-miss when row was canceled mid-flight -> returns FenceLost and aborts chatloop.
@@ -2767,4 +2779,207 @@ func TestToolCallJournal_UnownedInterruptBillsOnlyCompletedAndDistinguishesDispa
 	require.NotContains(t, gotUndispatched, "may have completed")
 	require.Equal(t, 1, usageRowCount)
 	require.Equal(t, int64(4000), gotBilledMs, "unowned interrupt must bill only completed row (4s), not 5m dead-runner dispatched row")
+}
+
+func TestToolCallJournal_InterruptedResumedCallBillsOnlyResumedAttempt(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-res-int", "read_file", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-res-int", ToolName: "read_file", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	// Seed a dispatched row from an earlier attempt at t0 (15m budget).
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             ids["call-res-int"],
+		MessageID:      env.assistantMsgID,
+		ToolName:       "read_file",
+		RecoveryClass:  recoveryClassReplayable,
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
+		StartedAt:      t0,
+		ChatID:         env.chat.ID,
+		RunnerID:       env.runnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+
+	// Resume at t0 + 10m; DispatchChatToolCall must atomically persist resumed started_at.
+	resumeAt := t0.Add(10 * time.Minute)
+	clk := quartz.NewMock(t)
+	clk.Set(resumeAt)
+	journal := newDBToolCallJournal(env.db, clk, testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	beginRes, err := journal.Begin(ctx, calls[0], &journalTestMCPTool{name: "read_file"}, resumeAt)
+	require.NoError(t, err)
+	require.Equal(t, chatloop.JournalActionRun, beginRes.Action)
+	require.Equal(t, resumeAt, beginRes.StartedAt.UTC())
+
+	// Verify DB row already carries resumeAt BEFORE Complete is ever called.
+	row, err := env.db.GetChatToolCallByID(ctx, ids["call-res-int"])
+	require.NoError(t, err)
+	require.Equal(t, database.ChatToolCallStatusDispatched, row.Status)
+	require.Equal(t, resumeAt, row.StartedAt.UTC())
+
+	// Owned interrupt 1 minute after resume (without Complete) must bill 60s, not 11m.
+	interruptedAt := resumeAt.Add(time.Minute)
+	closedMsgs, err := chatstate.ClosePendingToolCalls(ctx, env.db, testutil.Logger(t), chatstate.ClosePendingToolCallsInput{
+		Chat:           env.chat,
+		MessageID:      env.assistantMsgID,
+		Calls:          calls,
+		Reason:         interruptedToolResultErrorMessage,
+		ClosedAt:       interruptedAt,
+		BillDispatched: true,
+	})
+	require.NoError(t, err)
+	var billedMs int64
+	for _, m := range closedMsgs {
+		if m.RuntimeMs.Valid {
+			billedMs = m.RuntimeMs.Int64
+		}
+	}
+	require.Equal(t, int64(60_000), billedMs, "owned interrupt on resumed call must bill 1m resumed attempt, not 11m total")
+}
+
+func TestToolCallJournal_FenceLossCancelsInFlightSibling(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-fence", "read_file", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-sibling", "read_file", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-fence", ToolName: "read_file", Input: `{}`},
+		{ToolCallID: "call-sibling", ToolName: "read_file", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	siblingRunning := make(chan struct{})
+	siblingCanceled := make(chan struct{})
+
+	tool := &journalTestMCPTool{
+		name: "read_file",
+		run: func(runCtx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			if call.ID == "call-sibling" {
+				close(siblingRunning)
+				<-runCtx.Done()
+				close(siblingCanceled)
+				return fantasy.NewTextErrorResponse(runCtx.Err().Error()), nil
+			}
+			// Wait until sibling is running, then tombstone call-fence so Complete hits FenceLost.
+			<-siblingRunning
+			require.NoError(t, env.db.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
+				IDs:        []uuid.UUID{ids["call-fence"]},
+				ChatID:     env.chat.ID,
+				MessageID:  env.assistantMsgID,
+				ToolNames:  []string{"read_file"},
+				CanceledAt: time.Now().UTC(),
+			}))
+			return fantasy.NewTextResponse(`{"done":true}`), nil
+		},
+	}
+
+	journal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	_, err := chatloop.ExecuteLocalTools(ctx, chatloop.ExecuteLocalToolsOptions{
+		Tools:     []fantasy.AgentTool{tool},
+		ToolCalls: calls,
+		Journal:   journal,
+		Logger:    testutil.Logger(t),
+		Clock:     quartz.NewReal(),
+	})
+	require.ErrorIs(t, err, errTaskExpectedExit)
+	select {
+	case <-siblingCanceled:
+	case <-ctx.Done():
+		t.Fatal("fence loss must cancel in-flight sibling batchCtx")
+	}
+}
+
+func TestToolCallJournal_OwnedInterruptAgentCancelReceivedSemantics(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-disp-not-rec", "write_file", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-disp-rec", "edit_files", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-undisp-not-rec", "write_file", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-disp-not-rec", ToolName: "write_file", Input: `{}`},
+		{ToolCallID: "call-disp-rec", ToolName: "edit_files", Input: `{}`},
+		{ToolCallID: "call-undisp-not-rec", ToolName: "write_file", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	t0 := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	for _, item := range []struct {
+		id   string
+		name string
+	}{
+		{"call-disp-not-rec", "write_file"},
+		{"call-disp-rec", "edit_files"},
+	} {
+		_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+			ID:             ids[item.id],
+			MessageID:      env.assistantMsgID,
+			ToolName:       item.name,
+			RecoveryClass:  recoveryClassAgentDeduped,
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
+			StartedAt:      t0,
+			ChatID:         env.chat.ID,
+			RunnerID:       env.runnerID,
+			HistoryVersion: env.chat.HistoryVersion,
+		})
+		require.NoError(t, err)
+	}
+
+	msgs, err := chatstate.ClosePendingToolCalls(ctx, env.db, testutil.Logger(t), chatstate.ClosePendingToolCallsInput{
+		Chat:      env.chat,
+		MessageID: env.assistantMsgID,
+		Calls:     calls,
+		Reason:    interruptedToolResultErrorMessage,
+		ClosedAt:  t0.Add(time.Minute),
+		AgentCanceled: map[string]chatstate.AgentCancelResult{
+			"call-disp-not-rec": {
+				Response: fantasy.NewTextErrorResponse("tool call was canceled before it ran; no changes were made"),
+				Received: false,
+			},
+			"call-disp-rec": {
+				Response: fantasy.NewTextResponse(`{"ok":true,"files":[{"path":"a.go"}]}`),
+				Received: true,
+			},
+			"call-undisp-not-rec": {
+				Response: fantasy.NewTextErrorResponse("tool call was canceled before it ran; no changes were made"),
+				Received: false,
+			},
+		},
+		BillDispatched: true,
+	})
+	require.NoError(t, err)
+
+	results := make(map[string]string, 3)
+	for _, m := range msgs {
+		parts, err := chatprompt.ParseContent(database.ChatMessage{
+			Content:        m.Content,
+			ContentVersion: m.ContentVersion,
+		})
+		require.NoError(t, err)
+		for _, p := range parts {
+			if p.Type == codersdk.ChatMessagePartTypeToolResult {
+				results[p.ToolCallID] = string(p.Result)
+			}
+		}
+	}
+
+	// Dispatched call with Received=false must NOT falsely claim "no changes were made".
+	require.Contains(t, results["call-disp-not-rec"], chatprompt.InterruptedAtMostOnceToolMessage)
+	require.NotContains(t, results["call-disp-not-rec"], "no changes were made")
+	// Dispatched call with Received=true preserves authoritative agent response.
+	require.Contains(t, results["call-disp-rec"], "a.go")
+	// Undispatched call with Received=false keeps "canceled before it ran; no changes were made".
+	require.Contains(t, results["call-undisp-not-rec"], "no changes were made")
 }

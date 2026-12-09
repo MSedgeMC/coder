@@ -31,6 +31,23 @@ inserted AS (
         dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
         true AS inserted
 ),
+resumed AS (
+    UPDATE chat_tool_calls ctc
+    SET
+        started_at = @started_at::timestamptz,
+        updated_at = statement_timestamp()
+    FROM fence
+    WHERE ctc.id = @id::uuid
+      AND ctc.chat_id = fence.id
+      AND ctc.status = 'dispatched'
+      AND ctc.recovery_class <> 'at_most_once'
+      AND ctc.deadline_at > statement_timestamp()
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+    RETURNING
+        ctc.id, ctc.chat_id, ctc.message_id, ctc.tool_name, ctc.status, ctc.recovery_class,
+        ctc.dispatched_at, ctc.deadline_at, ctc.started_at, ctc.completed_at, ctc.state, ctc.result, ctc.updated_at,
+        false AS inserted
+),
 existing AS (
     SELECT
         ctc.id, ctc.chat_id, ctc.message_id, ctc.tool_name, ctc.status, ctc.recovery_class,
@@ -40,6 +57,7 @@ existing AS (
     INNER JOIN fence ON ctc.chat_id = fence.id
     WHERE ctc.id = @id::uuid
       AND NOT EXISTS (SELECT 1 FROM inserted)
+      AND NOT EXISTS (SELECT 1 FROM resumed)
 )
 SELECT
     id, chat_id, message_id, tool_name, status, recovery_class,
@@ -47,6 +65,13 @@ SELECT
     inserted,
     statement_timestamp()::timestamptz AS db_now
 FROM inserted
+UNION ALL
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    inserted,
+    statement_timestamp()::timestamptz AS db_now
+FROM resumed
 UNION ALL
 SELECT
     id, chat_id, message_id, tool_name, status, recovery_class,

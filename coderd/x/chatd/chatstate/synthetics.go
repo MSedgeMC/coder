@@ -20,6 +20,13 @@ import (
 	"github.com/coder/coder/v2/codersdk"
 )
 
+// AgentCancelResult carries the workspace agent's cancel response and whether
+// the agent still had a record of the call.
+type AgentCancelResult struct {
+	Response fantasy.ToolResponse
+	Received bool
+}
+
 // ClosePendingToolCallsInput configures [ClosePendingToolCalls].
 type ClosePendingToolCallsInput struct {
 	Chat      database.Chat
@@ -33,9 +40,12 @@ type ClosePendingToolCallsInput struct {
 	// result CreatedAt fields, and open-call billing windows. Defaults to
 	// time.Now().UTC() when zero.
 	ClosedAt time.Time
-	// AgentCanceled optionally maps provider tool-call ID to an authoritative
-	// cancel response returned by the workspace agent.
-	AgentCanceled map[string]fantasy.ToolResponse
+	// AgentCanceled optionally maps provider tool-call ID to the workspace
+	// agent's cancel result. When Received is false for an already-dispatched
+	// journal row (e.g., agent restarted or expired its entry), ClosePendingToolCalls
+	// does not trust "canceled before it ran" and falls back to an indeterminate
+	// in-progress error instead.
+	AgentCanceled map[string]AgentCancelResult
 	// FallbackIntervals optionally provides in-memory execution timings by
 	// call index when a call has no journal row.
 	FallbackIntervals map[int]chatprompt.BilledInterval
@@ -132,15 +142,22 @@ func ClosePendingToolCalls(
 		}
 
 		row, hasRow := journalByID[callID]
-		resp, hasCancelResp := input.AgentCanceled[call.ToolCallID]
-		if !hasCancelResp {
-			if hasID && hasRow &&
-				row.Status == database.ChatToolCallStatusDispatched &&
-				row.RecoveryClass == chatprompt.ToolCallRecoveryClassAtMostOnce {
-				resp = fantasy.NewTextErrorResponse(chatprompt.InterruptedAtMostOnceToolMessage)
-			} else {
-				resp = fantasy.NewTextErrorResponse(input.Reason)
-			}
+		isDispatched := hasID && hasRow && row.Status == database.ChatToolCallStatusDispatched
+		cancelRes, hasCancelResp := input.AgentCanceled[call.ToolCallID]
+		var resp fantasy.ToolResponse
+		switch {
+		case hasCancelResp && (cancelRes.Received || !isDispatched):
+			// Trust Received == true unconditionally. Trust Received == false
+			// ("canceled before it ran; no changes were made") only when no
+			// dispatched journal row exists; if the call was dispatched, the
+			// agent may have restarted or evicted its record after running it.
+			resp = cancelRes.Response
+		case hasCancelResp && isDispatched:
+			resp = fantasy.NewTextErrorResponse(chatprompt.InterruptedAtMostOnceToolMessage)
+		case isDispatched && row.RecoveryClass == chatprompt.ToolCallRecoveryClassAtMostOnce:
+			resp = fantasy.NewTextErrorResponse(chatprompt.InterruptedAtMostOnceToolMessage)
+		default:
+			resp = fantasy.NewTextErrorResponse(input.Reason)
 		}
 		if input.TruncateText != nil {
 			resp.Content = input.TruncateText(resp.Content)

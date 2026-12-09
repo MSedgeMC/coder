@@ -791,7 +791,7 @@ func (s *taskStarter) cancelableToolCallsFromHistory(ctx context.Context, chat d
 // cancelUnresolvedToolCalls sends the chat's agent a cancel request for each
 // call and returns the calls' results by provider tool call ID. It logs a
 // warning for each call without a result.
-func (s *taskStarter) cancelUnresolvedToolCalls(ctx context.Context, chat database.Chat, calls []fantasy.ToolCallContent, ids map[string]uuid.UUID) map[string]fantasy.ToolResponse {
+func (s *taskStarter) cancelUnresolvedToolCalls(ctx context.Context, chat database.Chat, calls []fantasy.ToolCallContent, ids map[string]uuid.UUID) map[string]chatstate.AgentCancelResult {
 	if len(calls) == 0 {
 		return nil
 	}
@@ -808,7 +808,7 @@ func (s *taskStarter) cancelUnresolvedToolCalls(ctx context.Context, chat databa
 	conn.SetExtraHeaders(http.Header{workspacesdk.CoderChatIDHeader: {chat.ID.String()}})
 	// Send the cancels concurrently so a slow call does not use up the
 	// timeout of the others.
-	responses := make([]fantasy.ToolResponse, len(calls))
+	responses := make([]chatstate.AgentCancelResult, len(calls))
 	errs := make([]error, len(calls))
 	var wg sync.WaitGroup
 	for i, call := range calls {
@@ -820,11 +820,13 @@ func (s *taskStarter) cancelUnresolvedToolCalls(ctx context.Context, chat databa
 					errs[i] = xerrors.Errorf("cancel panicked: %v", r)
 				}
 			}()
-			responses[i], errs[i] = chattool.CancelToolCall(ctx, conn, ids[call.ToolCallID], call.ToolName)
+			resp, received, err := chattool.CancelToolCallWithStatus(ctx, conn, ids[call.ToolCallID], call.ToolName)
+			responses[i] = chatstate.AgentCancelResult{Response: resp, Received: received}
+			errs[i] = err
 		})
 	}
 	wg.Wait()
-	results := make(map[string]fantasy.ToolResponse, len(calls))
+	results := make(map[string]chatstate.AgentCancelResult, len(calls))
 	for i, call := range calls {
 		if errs[i] != nil {
 			logger.Warn(ctx, "cancel tool call on agent",
@@ -846,7 +848,7 @@ func committedPendingLocalToolCancellationMessages(
 	chat database.Chat,
 	interruptedAt time.Time,
 	toolCompletions map[int]messagepartbuffer.ToolCompletion,
-	canceled map[string]fantasy.ToolResponse,
+	canceled map[string]chatstate.AgentCancelResult,
 ) ([]chatstate.Message, error) {
 	messages, err := store.GetChatMessagesByChatID(ctx, database.GetChatMessagesByChatIDParams{
 		ChatID:  chat.ID,

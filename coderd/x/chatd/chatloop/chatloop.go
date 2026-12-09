@@ -1529,6 +1529,15 @@ type runOneOutcome struct {
 	cancelSiblings    bool
 }
 
+func (o *runOneOutcome) setFenceLost(fenceErr error) error {
+	if fenceErr == nil {
+		fenceErr = xerrors.New("tool call journal fence lost")
+	}
+	o.fatalErr = fenceErr
+	o.cancelSiblings = true
+	return fenceErr
+}
+
 func (b *toolBatch) toolResultFromRecord(tc fantasy.ToolCallContent, rec chatprompt.ToolCallRecord, decodeErr error) fantasy.ToolResultContent {
 	if decodeErr != nil {
 		b.opts.Logger.Warn(context.Background(), "failed to decode persisted tool call record",
@@ -1592,13 +1601,7 @@ func (b *toolBatch) runOneWithJournal(
 		if found {
 			switch termRes.Action {
 			case JournalActionFenceLost:
-				fenceErr := termRes.FenceError
-				if fenceErr == nil {
-					fenceErr = xerrors.New("tool call journal fence lost")
-				}
-				outcome.fatalErr = fenceErr
-				outcome.cancelSiblings = true
-				return outcome, fenceErr
+				return outcome, outcome.setFenceLost(termRes.FenceError)
 			case JournalActionReplay:
 				outcome.content = b.toolResultFromRecord(tc, termRes.Record, termRes.DecodeError)
 				outcome.startedAt = termRes.StartedAt
@@ -1638,13 +1641,7 @@ func (b *toolBatch) runOneWithJournal(
 		}
 		switch beginRes.Action {
 		case JournalActionFenceLost:
-			fenceErr := beginRes.FenceError
-			if fenceErr == nil {
-				fenceErr = xerrors.New("tool call journal fence lost")
-			}
-			outcome.fatalErr = fenceErr
-			outcome.cancelSiblings = true
-			return outcome, fenceErr
+			return outcome, outcome.setFenceLost(beginRes.FenceError)
 		case JournalActionReplay:
 			outcome.content = b.toolResultFromRecord(tc, beginRes.Record, beginRes.DecodeError)
 			outcome.startedAt = beginRes.StartedAt
@@ -1742,13 +1739,7 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, completeErr
 		}
 		if completeRes.FenceLost {
-			fenceErr := completeRes.FenceError
-			if fenceErr == nil {
-				fenceErr = xerrors.New("tool call journal fence lost")
-			}
-			outcome.fatalErr = fenceErr
-			outcome.cancelSiblings = true
-			return outcome, fenceErr
+			return outcome, outcome.setFenceLost(completeRes.FenceError)
 		}
 		outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
 		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
@@ -1795,13 +1786,7 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, completeErr
 		}
 		if completeRes.FenceLost {
-			fenceErr := completeRes.FenceError
-			if fenceErr == nil {
-				fenceErr = xerrors.New("tool call journal fence lost")
-			}
-			outcome.fatalErr = fenceErr
-			outcome.cancelSiblings = true
-			return outcome, fenceErr
+			return outcome, outcome.setFenceLost(completeRes.FenceError)
 		}
 		if completeRes.Replay {
 			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)

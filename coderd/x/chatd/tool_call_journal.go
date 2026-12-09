@@ -531,24 +531,16 @@ func (j *dbToolCallJournal) Begin(
 			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, reason)
 		}
 		remaining := row.DeadlineAt.Sub(row.DbNow)
-		// Use this runner's current clock for billing so downtime between a
-		// crashed attempt and resume is not billed as active runtime, and store
-		// it in call state so CompleteChatToolCall persists it atomically.
+		// DispatchChatToolCall already updated started_at to this attempt's
+		// runner clock under the fence so both completion and an owned
+		// interrupt before completion bill only this attempt's active runtime.
 		// DispatchedAt still reflects the original dispatch for execute's
 		// WallDurationMs.
-		resumeStartedAt := j.clock.Now().UTC()
-		j.recordCallState(tc.ToolCallID, journalCallState{
-			id:            callID,
-			recoveryClass: row.RecoveryClass,
-			budget:        persistedBudget,
-			mcpConfigID:   mcpConfigID,
-			startedAt:     resumeStartedAt,
-		})
 		return j.buildRunResult(ctx, runResultTiming{
 			dispatchedAt:      row.DispatchedAt,
 			deadlineAt:        row.DeadlineAt,
 			dbNow:             row.DbNow,
-			startedAt:         resumeStartedAt,
+			startedAt:         row.StartedAt,
 			remaining:         remaining,
 			hasDeclared:       hasDeclared,
 			persistIfCanceled: row.RecoveryClass == recoveryClassAtMostOnce,
