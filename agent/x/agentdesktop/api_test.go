@@ -65,6 +65,8 @@ type fakeDesktop struct {
 	lastKeyUp       string
 	lastKeyUpCtxErr error
 	lastKeyUpHasDL  bool
+	keyUpStarted    chan struct{}
+	keyUpRelease    chan struct{}
 
 	thumbnailData []byte // if set, StopRecording includes a thumbnail
 
@@ -126,6 +128,12 @@ func (f *fakeDesktop) KeyDown(_ context.Context, key string) error {
 }
 
 func (f *fakeDesktop) KeyUp(ctx context.Context, key string) error {
+	if f.keyUpStarted != nil {
+		f.keyUpStarted <- struct{}{}
+	}
+	if f.keyUpRelease != nil {
+		<-f.keyUpRelease
+	}
 	f.lastKeyUp = key
 	f.lastKeyUpCtxErr = ctx.Err()
 	_, f.lastKeyUpHasDL = ctx.Deadline()
@@ -673,6 +681,61 @@ func TestHandleAction_HoldKeyCancelReleasesWithUncanceledCtx(t *testing.T) {
 	assert.Equal(t, "Control_L", fake.lastKeyUp)
 	assert.NoError(t, fake.lastKeyUpCtxErr, "KeyUp must run with an uncanceled detached context")
 	assert.True(t, fake.lastKeyUpHasDL, "KeyUp detached context must carry a bounded timeout")
+}
+
+func TestHandleAction_HoldKeyCancelRacingTimerStillReleasesWithUncanceledCtx(t *testing.T) {
+	t.Parallel()
+
+	logger := slogtest.Make(t, nil)
+	keyUpStarted := make(chan struct{}, 1)
+	keyUpRelease := make(chan struct{})
+	fake := &fakeDesktop{
+		startCfg:     agentdesktop.DisplayConfig{Width: 1920, Height: 1080},
+		keyUpStarted: keyUpStarted,
+		keyUpRelease: keyUpRelease,
+	}
+	mClk := quartz.NewMock(t)
+	trap := mClk.Trap().NewTimer("agentdesktop", "hold_key")
+	defer trap.Close()
+	api := agentdesktop.NewAPI(logger, fake, mClk)
+	defer api.Close()
+
+	text := "Alt_L"
+	dur := 100
+	body := agentdesktop.DesktopAction{
+		Action:   "hold_key",
+		Text:     &text,
+		Duration: &dur,
+	}
+	b, err := json.Marshal(body)
+	require.NoError(t, err)
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/action", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		api.Routes().ServeHTTP(rr, req)
+	}()
+
+	// Let the timer fire normally so the <-timer.C arm wins, then cancel reqCtx
+	// while KeyUp is in flight to verify KeyUp still runs on a detached context.
+	trap.MustWait(t.Context()).MustRelease(t.Context())
+	mClk.Advance(time.Duration(dur) * time.Millisecond).MustWait(t.Context())
+
+	<-keyUpStarted
+	cancel()
+	close(keyUpRelease)
+	<-done
+
+	assert.Equal(t, http.StatusRequestTimeout, rr.Code)
+	assert.Equal(t, "Alt_L", fake.lastKeyDown)
+	assert.Equal(t, "Alt_L", fake.lastKeyUp)
+	assert.NoError(t, fake.lastKeyUpCtxErr, "post-timer KeyUp must run with an uncanceled detached context")
+	assert.True(t, fake.lastKeyUpHasDL, "post-timer KeyUp detached context must carry a bounded timeout")
 }
 
 func TestHandleAction_HoldKeyMissingText(t *testing.T) {

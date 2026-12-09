@@ -23,8 +23,9 @@ func WithToolCallID(ctx context.Context, id uuid.UUID) context.Context {
 	return context.WithValue(ctx, toolCallIDContextKey{}, id)
 }
 
-// WithoutToolCallID returns a context without a tool call ID so requests omit
-// CoderToolCallIDHeader and bypass agent deduplication.
+// WithoutToolCallID clears any tool call ID carried by ctx so context-based
+// requests omit CoderToolCallIDHeader. It does not clear headers set directly
+// on a connection via SetExtraHeaders.
 func WithoutToolCallID(ctx context.Context) context.Context {
 	return context.WithValue(ctx, toolCallIDContextKey{}, uuid.Nil)
 }

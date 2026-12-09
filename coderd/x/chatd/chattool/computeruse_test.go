@@ -2013,6 +2013,19 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		)
 
 		parentID := uuid.New()
+		failedDragMoveID := uuid.NewSHA1(parentID, []byte("openai-action-2"))
+		var canceledID uuid.UUID
+		var cancelCtxErr error
+		var cancelHasDL bool
+		mockConn.EXPECT().CancelToolCall(gomock.Any(), failedDragMoveID).DoAndReturn(
+			func(ctx context.Context, id uuid.UUID) (workspacesdk.CancelToolCallResponse, error) {
+				canceledID = id
+				cancelCtxErr = ctx.Err()
+				_, cancelHasDL = ctx.Deadline()
+				return workspacesdk.CancelToolCallResponse{}, nil
+			},
+		)
+
 		ctx := workspacesdk.WithToolCallID(reqCtx, parentID)
 		resp, err := tool.Run(ctx, fantasy.ToolCall{
 			ID:    "call-openai",
@@ -2026,10 +2039,125 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		// Action 0: mouse_move, Action 1: left_mouse_down, Action 2: mouse_move (fails), Action 3: cleanup left_mouse_up
 		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-0")), calls[0].id)
 		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-1")), calls[1].id)
-		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-2")), calls[2].id)
+		require.Equal(t, failedDragMoveID, calls[2].id)
 		require.Equal(t, "left_mouse_up", calls[3].action)
 		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-release-mouse-2")), calls[3].id)
 		require.NoError(t, calls[3].ctxErr, "cleanup must run on an uncanceled context")
 		require.True(t, calls[3].hasDL, "cleanup context must have a bounded timeout")
+		require.Equal(t, failedDragMoveID, canceledID, "interrupted drag step must be tombstoned on agent")
+		require.NoError(t, cancelCtxErr)
+		require.True(t, cancelHasDL)
+	})
+
+	t.Run("OpenAIModifiedClickFailureReleasesModifiersAndBlocksUnmodifiedReplay", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockConn := agentconnmock.NewMockAgentConn(ctrl)
+
+		// Simulate an in-memory agent dedup table across two attempts with the
+		// same parent ToolCallID:
+		// Attempt 1: key_down(Control_L) + key_down(Shift_L) succeed and are cached;
+		// left_click fails while caller ctx cancels; cleanup releases Shift_L then
+		// Control_L on a detached timeout ctx and tombstones left_click.
+		// Attempt 2 (retry): key_down actions hit cache, then left_click hits the
+		// 409 tombstone and fails instead of clicking without modifiers held.
+		cached := make(map[uuid.UUID]workspacesdk.DesktopActionResponse)
+		canceled := make(map[uuid.UUID]bool)
+		var executedClicks int
+		type cleanupKey struct {
+			key    string
+			id     uuid.UUID
+			ctxErr error
+			hasDL  bool
+		}
+		var releasedKeys []cleanupKey
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		mockConn.EXPECT().ExecuteDesktopAction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, action workspacesdk.DesktopAction) (workspacesdk.DesktopActionResponse, error) {
+				id, hasID := workspacesdk.ToolCallIDFromContext(ctx)
+				if hasID {
+					if canceled[id] {
+						return workspacesdk.DesktopActionResponse{}, xerrors.New("409 Tool call was canceled.")
+					}
+					if prev, ok := cached[id]; ok {
+						return prev, nil
+					}
+				}
+				if action.Action == "left_click" {
+					if reqCtx.Err() == nil {
+						// Attempt 1: fail and cancel before delivering click.
+						cancel()
+						return workspacesdk.DesktopActionResponse{}, context.Canceled
+					}
+					executedClicks++
+				}
+				if action.Action == "key_up" && action.Text != nil {
+					_, hasDL := ctx.Deadline()
+					releasedKeys = append(releasedKeys, cleanupKey{
+						key:    *action.Text,
+						id:     id,
+						ctxErr: ctx.Err(),
+						hasDL:  hasDL,
+					})
+				}
+				resp := workspacesdk.DesktopActionResponse{Output: "ok"}
+				if hasID {
+					cached[id] = resp
+				}
+				return resp, nil
+			},
+		).AnyTimes()
+
+		mockConn.EXPECT().CancelToolCall(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, id uuid.UUID) (workspacesdk.CancelToolCallResponse, error) {
+				require.NoError(t, ctx.Err())
+				canceled[id] = true
+				return workspacesdk.CancelToolCallResponse{}, nil
+			},
+		).Times(1)
+
+		tool := chattool.NewComputerUseTool(
+			codersdk.ChatComputerUseProviderOpenAI,
+			"",
+			1600,
+			900,
+			func(context.Context) (workspacesdk.AgentConn, error) { return mockConn, nil },
+			nil,
+			quartz.NewReal(),
+			slogtest.Make(t, nil),
+		)
+
+		parentID := uuid.New()
+		input := `{"actions":[{"type":"click","button":"left","x":100,"y":200,"keys":["CTRL","SHIFT"]}]}`
+
+		// Attempt 1 fails on left_click and cleans up both modifiers in reverse order.
+		resp1, err := tool.Run(workspacesdk.WithToolCallID(reqCtx, parentID), fantasy.ToolCall{
+			ID: "call-mod", Name: "computer", Input: input,
+		})
+		require.NoError(t, err)
+		require.True(t, resp1.IsError)
+		require.Len(t, releasedKeys, 2)
+		require.Equal(t, "shift", releasedKeys[0].key)
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-release-key-2-1")), releasedKeys[0].id)
+		require.NoError(t, releasedKeys[0].ctxErr)
+		require.True(t, releasedKeys[0].hasDL)
+		require.Equal(t, "ctrl", releasedKeys[1].key)
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-release-key-2-0")), releasedKeys[1].id)
+		require.NoError(t, releasedKeys[1].ctxErr)
+		require.True(t, releasedKeys[1].hasDL)
+
+		// Attempt 2 retries with a fresh context and same parentID: must fail on
+		// the tombstoned left_click instead of silently clicking unmodified.
+		mockConn.EXPECT().CancelToolCall(gomock.Any(), gomock.Any()).Return(workspacesdk.CancelToolCallResponse{}, nil).AnyTimes()
+		resp2, err := tool.Run(workspacesdk.WithToolCallID(t.Context(), parentID), fantasy.ToolCall{
+			ID: "call-mod", Name: "computer", Input: input,
+		})
+		require.NoError(t, err)
+		require.True(t, resp2.IsError)
+		require.Contains(t, resp2.Content, "Tool call was canceled")
+		require.Zero(t, executedClicks, "retry must never execute an unmodified click after modifier cleanup")
 	})
 }

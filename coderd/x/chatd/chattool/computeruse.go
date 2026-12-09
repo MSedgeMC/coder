@@ -536,6 +536,7 @@ func (t *computerUseTool) runOpenAIComputerUse(
 		}
 		if _, resp, done := t.executeDesktopAction(actionCtx, conn, action.Action); done {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cleanupCancel()
 			if action.ReleaseMouseOnFailure {
 				mouseCtx := withDesktopSubToolCallID(cleanupCtx, fmt.Sprintf("openai-release-mouse-%d", idx))
 				_, err := conn.ExecuteDesktopAction(
@@ -549,7 +550,20 @@ func (t *computerUseTool) runOpenAIComputerUse(
 				}
 			}
 			t.releaseOpenAIModifierKeys(cleanupCtx, conn, idx, action.ReleaseKeysOnFailure)
-			cleanupCancel()
+			if action.ReleaseMouseOnFailure || len(action.ReleaseKeysOnFailure) > 0 {
+				// Cleanup released held mouse/modifier state that an earlier cached
+				// action installed. Tombstone the failed step on the agent so a retry
+				// cannot reuse cached down-events and silently perform an unmodified
+				// click or drag.
+				if failedID, ok := workspacesdk.ToolCallIDFromContext(actionCtx); ok {
+					if _, err := conn.CancelToolCall(cleanupCtx, failedID); err != nil {
+						t.logger.Warn(cleanupCtx, "failed to cancel interrupted OpenAI desktop action",
+							slog.F("action", action.Action.Action),
+							slog.Error(err),
+						)
+					}
+				}
+			}
 			return resp, nil
 		}
 	}

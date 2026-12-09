@@ -511,7 +511,6 @@ func TestAgentConn_ToolCallIDHeaders(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var got []observedReq
-	var signalCount atomic.Int64
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/processes/proc-1/signal", func(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +520,6 @@ func TestAgentConn_ToolCallIDHeaders(t *testing.T) {
 			toolCallID: r.Header.Get(workspacesdk.CoderToolCallIDHeader),
 		})
 		mu.Unlock()
-		signalCount.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(codersdk.Response{Message: "ok"})
 	})

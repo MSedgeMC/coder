@@ -472,25 +472,32 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 		}
 		timer := a.clock.NewTimer(time.Duration(dur)*time.Millisecond, "agentdesktop", "hold_key")
 		defer timer.Stop()
+		var canceledErr error
 		select {
 		case <-ctx.Done():
-			// Context canceled; release the key with a bounded detached timeout.
-			releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer releaseCancel()
-			if err := a.desktop.KeyUp(releaseCtx, *action.Text); err != nil {
+			canceledErr = ctx.Err()
+		case <-timer.C:
+			canceledErr = ctx.Err()
+		}
+		// Always release the key with a bounded detached context so a cancel
+		// racing with timer expiry or KeyUp cannot leave the key stuck down.
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer releaseCancel()
+		if err := a.desktop.KeyUp(releaseCtx, *action.Text); err != nil {
+			if canceledErr != nil {
 				logger.Warn(releaseCtx, "handleAction: KeyUp after context cancel", slog.Error(err))
+			} else {
+				httpapi.Write(releaseCtx, rw, http.StatusInternalServerError, codersdk.Response{
+					Message: "Key up failed.",
+					Detail:  err.Error(),
+				})
+				return
 			}
+		}
+		if canceledErr != nil {
 			httpapi.Write(releaseCtx, rw, http.StatusRequestTimeout, codersdk.Response{
 				Message: "Hold key action canceled.",
-				Detail:  ctx.Err().Error(),
-			})
-			return
-		case <-timer.C:
-		}
-		if err := a.desktop.KeyUp(ctx, *action.Text); err != nil {
-			httpapi.Write(ctx, rw, http.StatusInternalServerError, codersdk.Response{
-				Message: "Key up failed.",
-				Detail:  err.Error(),
+				Detail:  canceledErr.Error(),
 			})
 			return
 		}
