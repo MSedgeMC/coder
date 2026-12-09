@@ -72,10 +72,11 @@ type JournalCompleteInput struct {
 // JournalCompleteResult is returned by ToolCallJournal.Complete.
 type JournalCompleteResult struct {
 	// Replay is true when another worker already finalized the call and
-	// Record/CompletedAt carry the winning outcome.
+	// Record/StartedAt/CompletedAt carry the winning outcome.
 	Replay      bool
 	Record      chatprompt.ToolCallRecord
 	DecodeError error
+	StartedAt   time.Time
 	CompletedAt time.Time
 	// FenceLost is true when the call was already canceled or committed.
 	FenceLost  bool
@@ -85,11 +86,15 @@ type JournalCompleteResult struct {
 // ToolCallJournal is the persistence seam for durable local tool-call
 // execution.
 //
-// LookupTerminal returns an already-terminal (completed or expired) receipt
-// under the runner's fence before tool activation checks, so a completed call
-// still replays if its tool is no longer registered on retry.
+// ResolveExisting runs before tool activation and registry checks to inspect
+// any existing row for tc. Under the runner's chat fence it replays completed
+// or expired rows, reports JournalActionFenceLost for committed/canceled rows
+// or fence loss, and resolves dispatched rows that must not run again
+// (at_most_once or past deadline_at) by persisting an expired receipt. It
+// returns (zero, false, nil) only when no row exists or the row is a still-
+// valid resumable dispatched row.
 type ToolCallJournal interface {
-	LookupTerminal(ctx context.Context, tc fantasy.ToolCallContent) (JournalBeginResult, bool, error)
+	ResolveExisting(ctx context.Context, tc fantasy.ToolCallContent) (JournalBeginResult, bool, error)
 	Begin(ctx context.Context, tc fantasy.ToolCallContent, tool fantasy.AgentTool, startedAt time.Time) (JournalBeginResult, error)
 	Complete(ctx context.Context, input JournalCompleteInput) (JournalCompleteResult, error)
 }

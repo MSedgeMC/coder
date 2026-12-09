@@ -1288,7 +1288,7 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 		fatalMu    sync.Mutex
 		firstFatal error
 	)
-	recordFatal := func(err error) {
+	recordFatal := func(err error, cancelSiblings bool) {
 		if err == nil {
 			return
 		}
@@ -1297,7 +1297,9 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 			firstFatal = err
 		}
 		fatalMu.Unlock()
-		cancelBatch()
+		if cancelSiblings {
+			cancelBatch()
+		}
 	}
 
 	recorder := b.opts.BillingRecorder
@@ -1330,7 +1332,7 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 			executions[i].mcpServerConfigID = outcome.mcpServerConfigID
 			executions[i].fatalErr = outcome.fatalErr
 			if outcome.fatalErr != nil {
-				recordFatal(outcome.fatalErr)
+				recordFatal(outcome.fatalErr, outcome.cancelSiblings)
 			}
 			if !outcome.startedAt.IsZero() {
 				executions[i].interval.Start = outcome.startedAt
@@ -1524,6 +1526,7 @@ type runOneOutcome struct {
 	completedAt       time.Time
 	mcpServerConfigID uuid.UUID
 	fatalErr          error
+	cancelSiblings    bool
 }
 
 func (b *toolBatch) toolResultFromRecord(tc fantasy.ToolCallContent, rec chatprompt.ToolCallRecord, decodeErr error) fantasy.ToolResultContent {
@@ -1577,11 +1580,11 @@ func (b *toolBatch) runOneWithJournal(
 		}
 	}()
 
-	// Check for an already-terminal (completed or expired) receipt before
-	// tool registry and active checks so a completed call replays even if its
-	// tool or MCP server is unavailable on retry.
+	// Check any existing journal row before tool registry and active checks so
+	// completed, expired, or non-resumable dispatched calls resolve even if
+	// their tool or MCP server is unavailable on retry.
 	if b.opts.Journal != nil && tc.ToolName != chattool.FindToolsName {
-		termRes, found, termErr := b.opts.Journal.LookupTerminal(taskCtx, tc)
+		termRes, found, termErr := b.opts.Journal.ResolveExisting(taskCtx, tc)
 		if termErr != nil {
 			outcome.fatalErr = termErr
 			return outcome, termErr
@@ -1594,6 +1597,7 @@ func (b *toolBatch) runOneWithJournal(
 					fenceErr = xerrors.New("tool call journal fence lost")
 				}
 				outcome.fatalErr = fenceErr
+				outcome.cancelSiblings = true
 				return outcome, fenceErr
 			case JournalActionReplay:
 				outcome.content = b.toolResultFromRecord(tc, termRes.Record, termRes.DecodeError)
@@ -1639,6 +1643,7 @@ func (b *toolBatch) runOneWithJournal(
 				fenceErr = xerrors.New("tool call journal fence lost")
 			}
 			outcome.fatalErr = fenceErr
+			outcome.cancelSiblings = true
 			return outcome, fenceErr
 		case JournalActionReplay:
 			outcome.content = b.toolResultFromRecord(tc, beginRes.Record, beginRes.DecodeError)
@@ -1742,10 +1747,14 @@ func (b *toolBatch) runOneWithJournal(
 				fenceErr = xerrors.New("tool call journal fence lost")
 			}
 			outcome.fatalErr = fenceErr
+			outcome.cancelSiblings = true
 			return outcome, fenceErr
 		}
 		outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
 		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
+		if completeRes.Replay && !completeRes.StartedAt.IsZero() {
+			outcome.startedAt = completeRes.StartedAt
+		}
 		if !completeRes.CompletedAt.IsZero() {
 			outcome.completedAt = completeRes.CompletedAt
 		} else {
@@ -1791,11 +1800,15 @@ func (b *toolBatch) runOneWithJournal(
 				fenceErr = xerrors.New("tool call journal fence lost")
 			}
 			outcome.fatalErr = fenceErr
+			outcome.cancelSiblings = true
 			return outcome, fenceErr
 		}
 		if completeRes.Replay {
 			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
 			outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
+			if !completeRes.StartedAt.IsZero() {
+				outcome.startedAt = completeRes.StartedAt
+			}
 			if !completeRes.CompletedAt.IsZero() {
 				outcome.completedAt = completeRes.CompletedAt
 			} else {

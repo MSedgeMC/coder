@@ -16747,15 +16747,17 @@ UPDATE chat_tool_calls
 SET
     status = $1::chat_tool_call_status,
     result = $2::jsonb,
-    completed_at = $3::timestamptz,
+    started_at = $3::timestamptz,
+    completed_at = $4::timestamptz,
     updated_at = statement_timestamp()
-WHERE id = $4::uuid
+WHERE id = $5::uuid
   AND status = 'dispatched'
 `
 
 type CompleteChatToolCallParams struct {
 	Status      ChatToolCallStatus `db:"status" json:"status"`
 	Result      json.RawMessage    `db:"result" json:"result"`
+	StartedAt   time.Time          `db:"started_at" json:"started_at"`
 	CompletedAt time.Time          `db:"completed_at" json:"completed_at"`
 	ID          uuid.UUID          `db:"id" json:"id"`
 }
@@ -16764,6 +16766,7 @@ func (q *sqlQuerier) CompleteChatToolCall(ctx context.Context, arg CompleteChatT
 	result, err := q.db.ExecContext(ctx, completeChatToolCall,
 		arg.Status,
 		arg.Result,
+		arg.StartedAt,
 		arg.CompletedAt,
 		arg.ID,
 	)

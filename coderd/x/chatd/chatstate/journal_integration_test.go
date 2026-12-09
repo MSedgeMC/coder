@@ -93,6 +93,7 @@ func seedCompletedJournalReceipt(
 	rows, err := store.CompleteChatToolCall(ctx, database.CompleteChatToolCallParams{
 		Status:      database.ChatToolCallStatusCompleted,
 		Result:      json.RawMessage(encoded),
+		StartedAt:   now,
 		CompletedAt: now.Add(time.Second),
 		ID:          callID,
 	})

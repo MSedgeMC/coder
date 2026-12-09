@@ -3454,10 +3454,10 @@ func TestPurgeChatToolCalls(t *testing.T) {
 	oldExpired := insertRow(database.ChatToolCallStatusExpired, oldTime)
 
 	reg := prometheus.NewRegistry()
-	done := awaitDoTick(ctx, t, clk)
+	nextTick := awaitDoTicks(ctx, t, clk, 1)
 	closer := dbpurge.New(ctx, logger, db, &codersdk.DeploymentValues{}, reg, dbpurge.WithClock(clk))
 	defer closer.Close()
-	testutil.TryReceive(ctx, t, done)
+	nextTick()
 
 	exists := func(id uuid.UUID) bool {
 		var count int
@@ -3516,20 +3516,28 @@ func TestPurgeChatToolCallsBatchesAndCap(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Cap at 2 batches of 2 rows = 4 purged in one tick, leaving 1 row.
+	// Cap at 2 batches of 2 rows = 4 purged in tick 1 (leaving 1 row),
+	// then tick 2 drains the remaining row.
 	reg := prometheus.NewRegistry()
-	done := awaitDoTick(ctx, t, clk)
+	nextTick := awaitDoTicks(ctx, t, clk, 2)
 	closer := dbpurge.New(ctx, logger, db, &codersdk.DeploymentValues{}, reg,
 		dbpurge.WithClock(clk),
 		dbpurge.WithChatToolCallsPurgeLimits(2, 2),
 	)
 	defer closer.Close()
-	testutil.TryReceive(ctx, t, done)
+	nextTick()
 
 	var remaining int
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT count(*) FROM chat_tool_calls WHERE chat_id = $1`, chat.ID).Scan(&remaining))
 	require.Equal(t, 1, remaining, "per-tick cap must stop after 2 batches of 2")
 	require.Equal(t, 4, promhelp.CounterValue(t, reg, "coderd_dbpurge_records_purged_total", prometheus.Labels{
+		"record_type": "chat_tool_calls",
+	}))
+
+	nextTick()
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT count(*) FROM chat_tool_calls WHERE chat_id = $1`, chat.ID).Scan(&remaining))
+	require.Equal(t, 0, remaining, "second tick must drain remaining terminal row")
+	require.Equal(t, 5, promhelp.CounterValue(t, reg, "coderd_dbpurge_records_purged_total", prometheus.Labels{
 		"record_type": "chat_tool_calls",
 	}))
 }

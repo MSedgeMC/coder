@@ -324,12 +324,13 @@ func newDBToolCallJournal(
 	}
 }
 
-// LookupTerminal checks whether tc already has a terminal journal receipt
-// (completed or expired), or a dispatched row that must resolve immediately
-// without running the tool (at_most_once or past deadline). It verifies the
+// ResolveExisting checks whether tc already has a journal row that resolves
+// without running the tool: completed/expired rows replay, committed/canceled
+// rows report fence loss, and dispatched rows that must not re-run
+// (at_most_once or past deadline_at) expire immediately. It verifies the
 // runner's chat fence before replaying or expiring so a stale runner cannot
 // reuse another runner's receipts or mutate a row after losing ownership.
-func (j *dbToolCallJournal) LookupTerminal(
+func (j *dbToolCallJournal) ResolveExisting(
 	ctx context.Context,
 	tc fantasy.ToolCallContent,
 ) (chatloop.JournalBeginResult, bool, error) {
@@ -359,13 +360,8 @@ func (j *dbToolCallJournal) LookupTerminal(
 		}
 		return replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), true, nil
 	case database.ChatToolCallStatusDispatched:
-		var reason toolExpiryReason
-		switch {
-		case existing.RecoveryClass == recoveryClassAtMostOnce:
-			reason = expiryReasonAtMostOnceResume
-		case !existing.DeadlineAt.After(existing.DbNow):
-			reason = expiryReasonBudgetExceeded
-		default:
+		reason, mustExpire := dispatchedExpiryReason(existing.RecoveryClass, existing.DeadlineAt, existing.DbNow)
+		if !mustExpire {
 			return chatloop.JournalBeginResult{}, false, nil
 		}
 		if fenceRes, lost, err := j.verifyChatFence(ctx, "resume expiry"); err != nil {
@@ -396,6 +392,17 @@ func (j *dbToolCallJournal) LookupTerminal(
 		}, true, nil
 	default:
 		return chatloop.JournalBeginResult{}, false, nil
+	}
+}
+
+func dispatchedExpiryReason(recoveryClass string, deadlineAt, dbNow time.Time) (toolExpiryReason, bool) {
+	switch {
+	case recoveryClass == recoveryClassAtMostOnce:
+		return expiryReasonAtMostOnceResume, true
+	case !deadlineAt.After(dbNow):
+		return expiryReasonBudgetExceeded, true
+	default:
+		return 0, false
 	}
 }
 
@@ -520,22 +527,28 @@ func (j *dbToolCallJournal) Begin(
 		}, nil
 
 	case database.ChatToolCallStatusDispatched:
+		if reason, mustExpire := dispatchedExpiryReason(row.RecoveryClass, row.DeadlineAt, row.DbNow); mustExpire {
+			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, reason)
+		}
 		remaining := row.DeadlineAt.Sub(row.DbNow)
-		if row.RecoveryClass == recoveryClassAtMostOnce {
-			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, expiryReasonAtMostOnceResume)
-		}
-		if remaining <= 0 {
-			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, expiryReasonBudgetExceeded)
-		}
 		// Use this runner's current clock for billing so downtime between a
-		// crashed attempt and resume is not billed as active runtime.
+		// crashed attempt and resume is not billed as active runtime, and store
+		// it in call state so CompleteChatToolCall persists it atomically.
 		// DispatchedAt still reflects the original dispatch for execute's
 		// WallDurationMs.
+		resumeStartedAt := j.clock.Now().UTC()
+		j.recordCallState(tc.ToolCallID, journalCallState{
+			id:            callID,
+			recoveryClass: row.RecoveryClass,
+			budget:        persistedBudget,
+			mcpConfigID:   mcpConfigID,
+			startedAt:     resumeStartedAt,
+		})
 		return j.buildRunResult(ctx, runResultTiming{
 			dispatchedAt:      row.DispatchedAt,
 			deadlineAt:        row.DeadlineAt,
 			dbNow:             row.DbNow,
-			startedAt:         j.clock.Now().UTC(),
+			startedAt:         resumeStartedAt,
 			remaining:         remaining,
 			hasDeclared:       hasDeclared,
 			persistIfCanceled: row.RecoveryClass == recoveryClassAtMostOnce,
@@ -577,6 +590,10 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 	if completedAt.IsZero() {
 		completedAt = j.clock.Now().UTC()
 	}
+	startedAt := state.startedAt
+	if startedAt.IsZero() {
+		startedAt = completedAt
+	}
 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalPersistTimeout)
 	defer cancel()
@@ -584,6 +601,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 	rows, err := j.store.CompleteChatToolCall(persistCtx, database.CompleteChatToolCallParams{
 		Status:      targetStatus,
 		Result:      json.RawMessage(encoded),
+		StartedAt:   startedAt,
 		CompletedAt: completedAt,
 		ID:          state.id,
 	})
@@ -593,6 +611,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 	if rows == 1 {
 		return chatloop.JournalCompleteResult{
 			Record:      record,
+			StartedAt:   startedAt,
 			CompletedAt: completedAt,
 		}, nil
 	}
@@ -614,6 +633,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 			Replay:      true,
 			Record:      winRec,
 			DecodeError: decErr,
+			StartedAt:   existing.StartedAt,
 			CompletedAt: winCompletedAt,
 		}, nil
 	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
@@ -663,9 +683,8 @@ func (j *dbToolCallJournal) expireOnResume(
 	if err != nil {
 		return chatloop.JournalBeginResult{}, xerrors.Errorf("marshal expired tool call record: %w", err)
 	}
-	// No execution ran on this attempt (a previous runner crashed or failed
-	// before completing), so stamp CompletedAt = startedAt to record zero
-	// additional runtime instead of billing unobserved dead-pod downtime.
+	// Expired-on-resume calls bill zero runtime because execution did not run
+	// on this attempt and any abandoned runner duration is unobserved.
 	completedAt := startedAt
 	if completedAt.IsZero() {
 		completedAt = j.clock.Now().UTC()
@@ -677,6 +696,7 @@ func (j *dbToolCallJournal) expireOnResume(
 	rows, err := j.store.CompleteChatToolCall(persistCtx, database.CompleteChatToolCallParams{
 		Status:      database.ChatToolCallStatusExpired,
 		Result:      json.RawMessage(encoded),
+		StartedAt:   completedAt,
 		CompletedAt: completedAt,
 		ID:          callID,
 	})
@@ -687,7 +707,7 @@ func (j *dbToolCallJournal) expireOnResume(
 		return chatloop.JournalBeginResult{
 			Action:      chatloop.JournalActionReplay,
 			Record:      record,
-			StartedAt:   startedAt,
+			StartedAt:   completedAt,
 			CompletedAt: completedAt,
 		}, nil
 	}
@@ -778,8 +798,10 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 	}
 
 	// For write_file and edit_files, attempt an agent cancel and keep the
-	// agent's response (either the real write/edit result or confirmation
-	// that it was canceled before running) when it responds.
+	// agent's response only when the agent still has a record of the call
+	// (received == true). If received == false (e.g., agent restarted or
+	// expired the record), fall back to the indeterminate budget-exceeded
+	// message instead of claiming no changes were made.
 	if chattool.CanCancelToolCall(tc.ToolName) {
 		if resp, ok := j.bestEffortCancelOnAgent(ctx, callID, tc.ToolName); ok {
 			return resp
@@ -853,13 +875,16 @@ func (j *dbToolCallJournal) bestEffortCancelOnAgent(ctx context.Context, callID 
 	}
 	defer release()
 	conn.SetExtraHeaders(http.Header{workspacesdk.CoderChatIDHeader: {j.chat.ID.String()}})
-	resp, err := chattool.CancelToolCall(cancelCtx, conn, callID, toolName)
+	resp, received, err := chattool.CancelToolCallWithStatus(cancelCtx, conn, callID, toolName)
 	if err != nil {
 		j.logger.Warn(cancelCtx, "cancel expired tool call on agent",
 			slog.F("chat_id", j.chat.ID),
 			slog.F("tool_name", toolName),
 			slog.Error(err),
 		)
+		return fantasy.ToolResponse{}, false
+	}
+	if !received {
 		return fantasy.ToolResponse{}, false
 	}
 	return resp, true

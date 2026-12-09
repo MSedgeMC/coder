@@ -76,6 +76,7 @@ UPDATE chat_tool_calls
 SET
     status = @status::chat_tool_call_status,
     result = @result::jsonb,
+    started_at = @started_at::timestamptz,
     completed_at = @completed_at::timestamptz,
     updated_at = statement_timestamp()
 WHERE id = @id::uuid
