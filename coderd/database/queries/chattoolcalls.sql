@@ -40,8 +40,6 @@ resumed AS (
     WHERE ctc.id = @id::uuid
       AND ctc.chat_id = fence.id
       AND ctc.status = 'dispatched'
-      AND ctc.recovery_class <> 'at_most_once'
-      AND ctc.deadline_at > statement_timestamp()
       AND NOT EXISTS (SELECT 1 FROM inserted)
     RETURNING
         ctc.id, ctc.chat_id, ctc.message_id, ctc.tool_name, ctc.status, ctc.recovery_class,

@@ -1601,7 +1601,8 @@ func (b *toolBatch) runOneWithJournal(
 		if found {
 			switch termRes.Action {
 			case JournalActionFenceLost:
-				return outcome, outcome.setFenceLost(termRes.FenceError)
+				fenceErr := outcome.setFenceLost(termRes.FenceError)
+				return outcome, fenceErr
 			case JournalActionReplay:
 				outcome.content = b.toolResultFromRecord(tc, termRes.Record, termRes.DecodeError)
 				outcome.startedAt = termRes.StartedAt
@@ -1641,7 +1642,8 @@ func (b *toolBatch) runOneWithJournal(
 		}
 		switch beginRes.Action {
 		case JournalActionFenceLost:
-			return outcome, outcome.setFenceLost(beginRes.FenceError)
+			fenceErr := outcome.setFenceLost(beginRes.FenceError)
+			return outcome, fenceErr
 		case JournalActionReplay:
 			outcome.content = b.toolResultFromRecord(tc, beginRes.Record, beginRes.DecodeError)
 			outcome.startedAt = beginRes.StartedAt
@@ -1739,7 +1741,8 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, completeErr
 		}
 		if completeRes.FenceLost {
-			return outcome, outcome.setFenceLost(completeRes.FenceError)
+			fenceErr := outcome.setFenceLost(completeRes.FenceError)
+			return outcome, fenceErr
 		}
 		outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
 		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
@@ -1786,7 +1789,8 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, completeErr
 		}
 		if completeRes.FenceLost {
-			return outcome, outcome.setFenceLost(completeRes.FenceError)
+			fenceErr := outcome.setFenceLost(completeRes.FenceError)
+			return outcome, fenceErr
 		}
 		if completeRes.Replay {
 			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)

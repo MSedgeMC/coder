@@ -2859,7 +2859,7 @@ func TestToolCallJournal_FenceLossCancelsInFlightSibling(t *testing.T) {
 	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
 
 	siblingRunning := make(chan struct{})
-	siblingCanceled := make(chan struct{})
+	siblingCanceled := make(chan error, 1)
 
 	tool := &journalTestMCPTool{
 		name: "read_file",
@@ -2867,7 +2867,7 @@ func TestToolCallJournal_FenceLossCancelsInFlightSibling(t *testing.T) {
 			if call.ID == "call-sibling" {
 				close(siblingRunning)
 				<-runCtx.Done()
-				close(siblingCanceled)
+				siblingCanceled <- runCtx.Err()
 				return fantasy.NewTextErrorResponse(runCtx.Err().Error()), nil
 			}
 			// Wait until sibling is running, then tombstone call-fence so Complete hits FenceLost.
@@ -2892,11 +2892,9 @@ func TestToolCallJournal_FenceLossCancelsInFlightSibling(t *testing.T) {
 		Clock:     quartz.NewReal(),
 	})
 	require.ErrorIs(t, err, errTaskExpectedExit)
-	select {
-	case <-siblingCanceled:
-	case <-ctx.Done():
-		t.Fatal("fence loss must cancel in-flight sibling batchCtx")
-	}
+	require.NoError(t, ctx.Err(), "sibling must be canceled by fence loss, not outer test context timeout")
+	siblingErr := testutil.TryReceive(ctx, t, siblingCanceled)
+	require.ErrorIs(t, siblingErr, context.Canceled)
 }
 
 func TestToolCallJournal_OwnedInterruptAgentCancelReceivedSemantics(t *testing.T) {
