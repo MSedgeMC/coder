@@ -484,15 +484,14 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer releaseCancel()
 		if err := a.desktop.KeyUp(releaseCtx, *action.Text); err != nil {
-			if canceledErr != nil {
-				logger.Warn(releaseCtx, "handleAction: KeyUp after context cancel", slog.Error(err))
-			} else {
+			if canceledErr == nil {
 				httpapi.Write(releaseCtx, rw, http.StatusInternalServerError, codersdk.Response{
 					Message: "Key up failed.",
 					Detail:  err.Error(),
 				})
 				return
 			}
+			logger.Warn(releaseCtx, "handleAction: KeyUp after context cancel", slog.Error(err))
 		}
 		if canceledErr != nil {
 			httpapi.Write(releaseCtx, rw, http.StatusRequestTimeout, codersdk.Response{
@@ -528,23 +527,14 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	elapsedMs := a.clock.Since(handlerStart).Milliseconds()
-	if ctx.Err() != nil {
-		logger.Error(ctx, "handleAction: context canceled before writing response",
-			slog.F("action", action.Action),
-			slog.F("elapsed_ms", elapsedMs),
-			slog.Error(ctx.Err()),
-		)
-		httpapi.Write(context.WithoutCancel(ctx), rw, http.StatusRequestTimeout, codersdk.Response{
-			Message: "Desktop action canceled.",
-			Detail:  ctx.Err().Error(),
-		})
-		return
-	}
+	// The desktop action above already succeeded. Write 200 OK even if the
+	// caller's context canceled afterward so tool-call deduplication caches
+	// the real outcome instead of an error that would prompt a duplicate input.
 	logger.Info(ctx, "handleAction: writing response",
 		slog.F("action", action.Action),
 		slog.F("elapsed_ms", elapsedMs),
 	)
-	httpapi.Write(ctx, rw, http.StatusOK, resp)
+	httpapi.Write(context.WithoutCancel(ctx), rw, http.StatusOK, resp)
 }
 
 // Close shuts down the desktop session if one is running.

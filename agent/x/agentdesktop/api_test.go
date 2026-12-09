@@ -67,6 +67,7 @@ type fakeDesktop struct {
 	lastKeyUpHasDL  bool
 	keyUpStarted    chan struct{}
 	keyUpRelease    chan struct{}
+	onClick         func()
 
 	thumbnailData []byte // if set, StopRecording includes a thumbnail
 
@@ -99,6 +100,9 @@ func (f *fakeDesktop) Move(_ context.Context, x, y int) error {
 
 func (f *fakeDesktop) Click(_ context.Context, x, y int, _ agentdesktop.MouseButton) error {
 	f.lastClick = [3]int{x, y, 1}
+	if f.onClick != nil {
+		f.onClick()
+	}
 	return nil
 }
 
@@ -722,7 +726,9 @@ func TestHandleAction_HoldKeyCancelRacingTimerStillReleasesWithUncanceledCtx(t *
 	}()
 
 	// Let the timer fire normally so the <-timer.C arm wins, then cancel reqCtx
-	// while KeyUp is in flight to verify KeyUp still runs on a detached context.
+	// while KeyUp is in flight to verify KeyUp still runs on a detached context
+	// and the completed action returns 200 OK instead of an error that would
+	// prompt a duplicate retry.
 	trap.MustWait(t.Context()).MustRelease(t.Context())
 	mClk.Advance(time.Duration(dur) * time.Millisecond).MustWait(t.Context())
 
@@ -731,11 +737,46 @@ func TestHandleAction_HoldKeyCancelRacingTimerStillReleasesWithUncanceledCtx(t *
 	close(keyUpRelease)
 	<-done
 
-	assert.Equal(t, http.StatusRequestTimeout, rr.Code)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	var resp agentdesktop.DesktopActionResponse
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&resp))
+	assert.Equal(t, "hold_key action performed", resp.Output)
 	assert.Equal(t, "Alt_L", fake.lastKeyDown)
 	assert.Equal(t, "Alt_L", fake.lastKeyUp)
 	assert.NoError(t, fake.lastKeyUpCtxErr, "post-timer KeyUp must run with an uncanceled detached context")
 	assert.True(t, fake.lastKeyUpHasDL, "post-timer KeyUp detached context must carry a bounded timeout")
+}
+
+func TestHandleAction_PostActionCancelReturns200(t *testing.T) {
+	t.Parallel()
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fake := &fakeDesktop{
+		startCfg: agentdesktop.DisplayConfig{Width: 1920, Height: 1080},
+		onClick:  cancel,
+	}
+	api := agentdesktop.NewAPI(slogtest.Make(t, nil), fake, nil)
+	defer api.Close()
+
+	coord := [2]int{100, 200}
+	b, err := json.Marshal(agentdesktop.DesktopAction{
+		Action:     "left_click",
+		Coordinate: &coord,
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/action", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	api.Routes().ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	var resp agentdesktop.DesktopActionResponse
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&resp))
+	assert.Equal(t, "left_click action performed", resp.Output)
+	assert.Equal(t, [3]int{100, 200, 1}, fake.lastClick)
 }
 
 func TestHandleAction_HoldKeyMissingText(t *testing.T) {
