@@ -92,34 +92,31 @@ func buildCommitStepMessages(input buildCommitStepMessagesInput) (stepMessagesFo
 		messages = append(messages, assistantMessage(input.modelConfigID, contentVersion, assistantContent, input.step))
 	}
 
+	projectedInputs := make([]chatprompt.ProjectedToolResultInput, 0, len(toolResults))
 	for _, toolResult := range toolResults {
-		part := chatprompt.PartFromContentWithLogger(context.Background(), input.logger, toolResult)
-		applyToolMetadata(&part, input.toolNameToConfigID)
-		if part.ToolCallID != "" && input.step.ToolResultCreatedAt != nil {
-			if ts, ok := input.step.ToolResultCreatedAt[part.ToolCallID]; ok {
-				part.CreatedAt = &ts
-			}
+		var createdAt time.Time
+		if toolResult.ToolCallID != "" && input.step.ToolResultCreatedAt != nil {
+			createdAt = input.step.ToolResultCreatedAt[toolResult.ToolCallID]
 		}
-		content, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{part})
-		if err != nil {
-			return stepMessagesForCommit{}, xerrors.Errorf("marshal tool result: %w", err)
+		var mcpConfigID uuid.UUID
+		if toolResult.ToolName != "" && len(input.toolNameToConfigID) > 0 {
+			mcpConfigID = input.toolNameToConfigID[toolResult.ToolName]
 		}
-		userResult, err := chattool.UserResultFromMetadata(toolResult.ClientMetadata)
-		if err != nil {
-			return stepMessagesForCommit{}, err
-		}
-		visibility := database.ChatMessageVisibilityBoth
-		if len(userResult) > 0 {
-			visibility = database.ChatMessageVisibilityModel
-			userPart := part
-			userPart.Result = userResult
-			userContent, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{userPart})
-			if err != nil {
-				return stepMessagesForCommit{}, xerrors.Errorf("marshal user tool result: %w", err)
-			}
-			messages = append(messages, baseMessage(database.ChatMessageRoleTool, database.ChatMessageVisibilityUser, input.modelConfigID, contentVersion, userContent))
-		}
-		messages = append(messages, baseMessage(database.ChatMessageRoleTool, visibility, input.modelConfigID, contentVersion, content))
+		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
+			Content:           toolResult,
+			MCPServerConfigID: mcpConfigID,
+			CreatedAt:         createdAt,
+		})
+	}
+	// Assistant parts already promoted attachments when assistantBlocks is
+	// non-empty; for tool-only steps, buildAssistantParts promoted them into
+	// the leading assistant message above.
+	projected, err := chatprompt.ProjectToolResultMessages(context.Background(), input.logger, projectedInputs, false)
+	if err != nil {
+		return stepMessagesForCommit{}, err
+	}
+	for _, pm := range projected {
+		messages = append(messages, baseMessage(pm.Role, pm.Visibility, input.modelConfigID, contentVersion, pm.Content))
 	}
 
 	// Usage sums runtime_ms across rows, so the batch window is billed
