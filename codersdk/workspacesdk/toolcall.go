@@ -23,10 +23,20 @@ func WithToolCallID(ctx context.Context, id uuid.UUID) context.Context {
 	return context.WithValue(ctx, toolCallIDContextKey{}, id)
 }
 
+// WithoutToolCallID returns a context without a tool call ID so requests that
+// must not be deduplicated or cached by the agent (such as read-only desktop
+// screenshots) omit CoderToolCallIDHeader.
+func WithoutToolCallID(ctx context.Context) context.Context {
+	return context.WithValue(ctx, toolCallIDContextKey{}, uuid.Nil)
+}
+
 // ToolCallIDFromContext returns the tool call ID set by WithToolCallID.
 func ToolCallIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(toolCallIDContextKey{}).(uuid.UUID)
-	return id, ok
+	if !ok || id == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return id, true
 }
 
 // CancelToolCallResponse is the response to a tool call cancel. The agent

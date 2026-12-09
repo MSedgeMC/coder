@@ -11,6 +11,7 @@ import (
 
 	"charm.land/fantasy"
 	fantasyanthropic "charm.land/fantasy/providers/anthropic"
+	"github.com/google/uuid"
 	"golang.org/x/xerrors"
 
 	"cdr.dev/slog/v3"
@@ -400,10 +401,16 @@ func (t *computerUseTool) runActionPerCallComputerUse(
 		presses = *input.Repeat
 	}
 	var actionResp workspacesdk.DesktopActionResponse
-	for range presses {
+	for i := range presses {
+		actionCtx := ctx
+		if isReadOnlyDesktopAction(action.Action) {
+			actionCtx = workspacesdk.WithoutToolCallID(ctx)
+		} else {
+			actionCtx = withDesktopSubToolCallID(ctx, fmt.Sprintf("desktop-action-%d", i))
+		}
 		var errResp fantasy.ToolResponse
 		var done bool
-		actionResp, errResp, done = t.executeDesktopAction(ctx, conn, action)
+		actionResp, errResp, done = t.executeDesktopAction(actionCtx, conn, action)
 		if done {
 			return errResp, nil
 		}
@@ -516,24 +523,33 @@ func (t *computerUseTool) runOpenAIComputerUse(
 	if err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	for _, action := range actions {
+	for idx, action := range actions {
 		if action.WaitDurationMillis > 0 {
 			t.wait(ctx, action.WaitDurationMillis)
 			continue
 		}
-		if _, resp, done := t.executeDesktopAction(ctx, conn, action.Action); done {
+		actionCtx := ctx
+		if isReadOnlyDesktopAction(action.Action.Action) {
+			actionCtx = workspacesdk.WithoutToolCallID(ctx)
+		} else {
+			actionCtx = withDesktopSubToolCallID(ctx, fmt.Sprintf("openai-action-%d", idx))
+		}
+		if _, resp, done := t.executeDesktopAction(actionCtx, conn, action.Action); done {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			if action.ReleaseMouseOnFailure {
+				mouseCtx := withDesktopSubToolCallID(cleanupCtx, fmt.Sprintf("openai-release-mouse-%d", idx))
 				_, err := conn.ExecuteDesktopAction(
-					ctx,
+					mouseCtx,
 					t.desktopAction("left_mouse_up", declaredWidth, declaredHeight),
 				)
 				if err != nil {
-					t.logger.Warn(ctx, "failed to release mouse after OpenAI drag error",
+					t.logger.Warn(cleanupCtx, "failed to release mouse after OpenAI drag error",
 						slog.Error(err),
 					)
 				}
 			}
-			t.releaseOpenAIModifierKeys(ctx, conn, action.ReleaseKeysOnFailure)
+			t.releaseOpenAIModifierKeys(cleanupCtx, conn, idx, action.ReleaseKeysOnFailure)
+			cleanupCancel()
 			return resp, nil
 		}
 	}
@@ -543,13 +559,15 @@ func (t *computerUseTool) runOpenAIComputerUse(
 func (t *computerUseTool) releaseOpenAIModifierKeys(
 	ctx context.Context,
 	conn workspacesdk.AgentConn,
+	actionIdx int,
 	keys []string,
 ) {
 	for i := len(keys) - 1; i >= 0; i-- {
 		key := keys[i]
 		action := t.desktopAction("key_up", 0, 0)
 		action.Text = &key
-		if _, err := conn.ExecuteDesktopAction(ctx, action); err != nil {
+		keyCtx := withDesktopSubToolCallID(ctx, fmt.Sprintf("openai-release-key-%d-%d", actionIdx, i))
+		if _, err := conn.ExecuteDesktopAction(keyCtx, action); err != nil {
 			t.logger.Warn(ctx, "failed to release OpenAI modifier key",
 				slog.F("key", key),
 				slog.Error(err),
@@ -680,7 +698,19 @@ func executeScreenshotAction(
 		ScaledWidth:  &declaredWidth,
 		ScaledHeight: &declaredHeight,
 	}
-	return conn.ExecuteDesktopAction(ctx, screenshotAction)
+	return conn.ExecuteDesktopAction(workspacesdk.WithoutToolCallID(ctx), screenshotAction)
+}
+
+func isReadOnlyDesktopAction(action string) bool {
+	return action == "screenshot" || action == "cursor_position"
+}
+
+func withDesktopSubToolCallID(ctx context.Context, suffix string) context.Context {
+	parentID, ok := workspacesdk.ToolCallIDFromContext(ctx)
+	if !ok {
+		return ctx
+	}
+	return workspacesdk.WithToolCallID(ctx, uuid.NewSHA1(parentID, []byte(suffix)))
 }
 
 func (t *computerUseTool) declaredActionDimensions() (declaredWidth, declaredHeight int) {

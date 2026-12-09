@@ -1,12 +1,14 @@
 package workspacesdk
 
 import (
+	"context"
 	"io"
 	"math"
 	neturl "net/url"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,4 +140,24 @@ func TestAgentRequestDefaultResponseLimit(t *testing.T) {
 	n, err := io.Copy(io.Discard, body)
 	require.ErrorContains(t, err, "workspace agent response exceeds 33554432 bytes")
 	require.Equal(t, agentResponseMaxBytes, n)
+}
+
+func TestWithoutToolCallID(t *testing.T) {
+	t.Parallel()
+
+	id := uuid.New()
+	ctx := WithToolCallID(context.Background(), id)
+	got, ok := ToolCallIDFromContext(ctx)
+	require.True(t, ok)
+	require.Equal(t, id, got)
+
+	stripped := WithoutToolCallID(ctx)
+	got, ok = ToolCallIDFromContext(stripped)
+	require.False(t, ok)
+	require.Equal(t, uuid.Nil, got)
+
+	nilCtx := WithToolCallID(context.Background(), uuid.Nil)
+	got, ok = ToolCallIDFromContext(nilCtx)
+	require.False(t, ok)
+	require.Equal(t, uuid.Nil, got)
 }

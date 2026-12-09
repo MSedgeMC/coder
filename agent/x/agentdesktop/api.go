@@ -474,10 +474,17 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			// Context canceled; release the key immediately.
-			if err := a.desktop.KeyUp(ctx, *action.Text); err != nil {
-				logger.Warn(ctx, "handleAction: KeyUp after context cancel", slog.Error(err))
+			// Context canceled; release the key on a detached timeout so the
+			// cleanup still runs after cancellation.
+			releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer releaseCancel()
+			if err := a.desktop.KeyUp(releaseCtx, *action.Text); err != nil {
+				logger.Warn(releaseCtx, "handleAction: KeyUp after context cancel", slog.Error(err))
 			}
+			httpapi.Write(releaseCtx, rw, http.StatusRequestTimeout, codersdk.Response{
+				Message: "Hold key action canceled.",
+				Detail:  ctx.Err().Error(),
+			})
 			return
 		case <-timer.C:
 		}
@@ -521,6 +528,10 @@ func (a *API) handleAction(rw http.ResponseWriter, r *http.Request) {
 			slog.F("elapsed_ms", elapsedMs),
 			slog.Error(ctx.Err()),
 		)
+		httpapi.Write(context.WithoutCancel(ctx), rw, http.StatusRequestTimeout, codersdk.Response{
+			Message: "Desktop action canceled.",
+			Detail:  ctx.Err().Error(),
+		})
 		return
 	}
 	logger.Info(ctx, "handleAction: writing response",

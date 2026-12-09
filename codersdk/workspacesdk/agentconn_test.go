@@ -3,6 +3,7 @@ package workspacesdk_test
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -487,6 +489,92 @@ func TestAgentConnOpenPreviewOnOutdatedAgent(t *testing.T) {
 
 	_, err := conn.OpenPreview(ctx, workspacesdk.OpenPreviewRequest{Path: "/home/coder/page.html"})
 	require.ErrorIs(t, err, workspacesdk.ErrPreviewsUnsupported)
+}
+
+func TestAgentConn_ToolCallIDHeaders(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitLong)
+	derpMap, _ := tailnettest.RunDERPAndSTUN(t)
+	clientID, agentID := uuid.New(), uuid.New()
+	clientConn, _ := newTailnetConn(t, derpMap, clientID, "client")
+	agentTailnetConn, agentIP := newTailnetConn(t, derpMap, agentID, "agent")
+	stitchTailnet(t, map[uuid.UUID]*tailnet.Conn{
+		clientID: clientConn,
+		agentID:  agentTailnetConn,
+	})
+
+	type observedReq struct {
+		path        string
+		toolCallID  string
+		contentType string
+	}
+	var mu sync.Mutex
+	var got []observedReq
+	var signalCount atomic.Int64
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/processes/proc-1/signal", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, observedReq{
+			path:       r.URL.Path,
+			toolCallID: r.Header.Get(workspacesdk.CoderToolCallIDHeader),
+		})
+		mu.Unlock()
+		signalCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(codersdk.Response{Message: "ok"})
+	})
+	mux.HandleFunc("/api/v0/mcp/call-tool", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, observedReq{
+			path:       r.URL.Path,
+			toolCallID: r.Header.Get(workspacesdk.CoderToolCallIDHeader),
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(workspacesdk.CallMCPToolResponse{})
+	})
+	mux.HandleFunc("/api/v0/desktop/action", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, observedReq{
+			path:        r.URL.Path,
+			toolCallID:  r.Header.Get(workspacesdk.CoderToolCallIDHeader),
+			contentType: r.Header.Get("Content-Type"),
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(workspacesdk.DesktopActionResponse{Output: "ok"})
+	})
+
+	serveTailnetHTTP(t, agentTailnetConn, mux)
+	conn := workspacesdk.NewAgentConn(clientConn, workspacesdk.AgentConnOptions{
+		AgentID: agentID,
+		Logger:  testutil.Logger(t),
+	})
+	require.True(t, clientConn.AwaitReachable(ctx, agentIP))
+
+	sigID := uuid.New()
+	require.NoError(t, conn.SignalProcess(workspacesdk.WithToolCallID(ctx, sigID), "proc-1", "terminate"))
+
+	mcpID := uuid.New()
+	_, err := conn.CallMCPTool(workspacesdk.WithToolCallID(ctx, mcpID), workspacesdk.CallMCPToolRequest{ToolName: "srv__tool"})
+	require.NoError(t, err)
+
+	desktopID := uuid.New()
+	_, err = conn.ExecuteDesktopAction(workspacesdk.WithToolCallID(ctx, desktopID), workspacesdk.DesktopAction{Action: "left_click"})
+	require.NoError(t, err)
+
+	_, err = conn.ExecuteDesktopAction(workspacesdk.WithoutToolCallID(workspacesdk.WithToolCallID(ctx, desktopID)), workspacesdk.DesktopAction{Action: "screenshot"})
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, got, 4)
+	require.Equal(t, observedReq{path: "/api/v0/processes/proc-1/signal", toolCallID: sigID.String()}, got[0])
+	require.Equal(t, observedReq{path: "/api/v0/mcp/call-tool", toolCallID: mcpID.String()}, got[1])
+	require.Equal(t, observedReq{path: "/api/v0/desktop/action", toolCallID: desktopID.String(), contentType: "application/json"}, got[2])
+	require.Equal(t, observedReq{path: "/api/v0/desktop/action", toolCallID: "", contentType: "application/json"}, got[3])
 }
 
 func newTailnetConn(t *testing.T, derpMap *tailcfg.DERPMap, id uuid.UUID, name string) (*tailnet.Conn, netip.Addr) {

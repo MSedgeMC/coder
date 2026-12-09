@@ -1865,3 +1865,171 @@ func assertScrollAction(
 	assert.Equal(t, direction, *action.ScrollDirection)
 	assert.Equal(t, amount, *action.ScrollAmount)
 }
+
+func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
+	t.Parallel()
+
+	const screenshotPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4n539HwAHFwLVF8kc1wAAAABJRU5ErkJggg=="
+	geometry := workspacesdk.DefaultDesktopGeometry()
+
+	t.Run("AnthropicKeyRepeatAndTrailingScreenshot", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockConn := agentconnmock.NewMockAgentConn(ctrl)
+
+		type call struct {
+			action string
+			id     uuid.UUID
+			hasID  bool
+		}
+		var calls []call
+		mockConn.EXPECT().ExecuteDesktopAction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, action workspacesdk.DesktopAction) (workspacesdk.DesktopActionResponse, error) {
+				id, ok := workspacesdk.ToolCallIDFromContext(ctx)
+				calls = append(calls, call{action: action.Action, id: id, hasID: ok})
+				if action.Action == "screenshot" {
+					return workspacesdk.DesktopActionResponse{
+						Output:         "screenshot",
+						ScreenshotData: screenshotPNG,
+					}, nil
+				}
+				return workspacesdk.DesktopActionResponse{Output: "ok"}, nil
+			},
+		).Times(4)
+
+		tool := chattool.NewComputerUseTool(
+			codersdk.ChatComputerUseProviderAnthropic,
+			fantasyanthropic.ComputerUse20251124,
+			geometry.DeclaredWidth,
+			geometry.DeclaredHeight,
+			func(context.Context) (workspacesdk.AgentConn, error) { return mockConn, nil },
+			nil,
+			quartz.NewReal(),
+			slogtest.Make(t, nil),
+		)
+
+		parentID := uuid.New()
+		ctx := workspacesdk.WithToolCallID(t.Context(), parentID)
+		resp, err := tool.Run(ctx, fantasy.ToolCall{
+			ID: "call-1", Name: "computer", Input: `{"action":"key","text":"Return","repeat":3}`,
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		require.Len(t, calls, 4)
+
+		// 3 mutating key presses get distinct deterministic sub-IDs.
+		for i := range 3 {
+			require.Equal(t, "key", calls[i].action)
+			require.True(t, calls[i].hasID)
+			require.Equal(t, uuid.NewSHA1(parentID, fmt.Appendf(nil, "desktop-action-%d", i)), calls[i].id)
+		}
+		require.NotEqual(t, calls[0].id, calls[1].id)
+		require.NotEqual(t, calls[1].id, calls[2].id)
+		// Trailing screenshot strips ToolCallID so it is never cached in agent RAM.
+		require.Equal(t, "screenshot", calls[3].action)
+		require.False(t, calls[3].hasID)
+	})
+
+	t.Run("CursorPositionStripsToolCallID", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockConn := agentconnmock.NewMockAgentConn(ctrl)
+
+		var gotHasID bool
+		mockConn.EXPECT().ExecuteDesktopAction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, action workspacesdk.DesktopAction) (workspacesdk.DesktopActionResponse, error) {
+				require.Equal(t, "cursor_position", action.Action)
+				_, gotHasID = workspacesdk.ToolCallIDFromContext(ctx)
+				return workspacesdk.DesktopActionResponse{Output: "x=10,y=20"}, nil
+			},
+		)
+
+		tool := chattool.NewComputerUseTool(
+			codersdk.ChatComputerUseProviderAnthropic,
+			fantasyanthropic.ComputerUseToolset20260801,
+			geometry.DeclaredWidth,
+			geometry.DeclaredHeight,
+			func(context.Context) (workspacesdk.AgentConn, error) { return mockConn, nil },
+			nil,
+			quartz.NewReal(),
+			slogtest.Make(t, nil),
+		)
+
+		ctx := workspacesdk.WithToolCallID(t.Context(), uuid.New())
+		resp, err := tool.Run(ctx, fantasy.ToolCall{
+			ID: "call-cur", Name: "computer", Input: `{"action":"cursor_position"}`,
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		require.False(t, gotHasID)
+	})
+
+	t.Run("OpenAIBatchSubIDsAndDetachedFailureCleanup", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockConn := agentconnmock.NewMockAgentConn(ctrl)
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		type call struct {
+			action string
+			id     uuid.UUID
+			hasID  bool
+			ctxErr error
+			hasDL  bool
+		}
+		var calls []call
+		mockConn.EXPECT().ExecuteDesktopAction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, action workspacesdk.DesktopAction) (workspacesdk.DesktopActionResponse, error) {
+				id, ok := workspacesdk.ToolCallIDFromContext(ctx)
+				_, hasDL := ctx.Deadline()
+				calls = append(calls, call{
+					action: action.Action,
+					id:     id,
+					hasID:  ok,
+					ctxErr: ctx.Err(),
+					hasDL:  hasDL,
+				})
+				// Fail the drag move after mouse_down and cancel caller ctx to prove
+				// cleanup runs with a detached timeout context and distinct sub-ID.
+				if action.Action == "mouse_move" && len(calls) == 3 {
+					cancel()
+					return workspacesdk.DesktopActionResponse{}, xerrors.New("drag canceled")
+				}
+				return workspacesdk.DesktopActionResponse{Output: "ok"}, nil
+			},
+		).Times(4)
+
+		tool := chattool.NewComputerUseTool(
+			codersdk.ChatComputerUseProviderOpenAI,
+			"",
+			1600,
+			900,
+			func(context.Context) (workspacesdk.AgentConn, error) { return mockConn, nil },
+			nil,
+			quartz.NewReal(),
+			slogtest.Make(t, nil),
+		)
+
+		parentID := uuid.New()
+		ctx := workspacesdk.WithToolCallID(reqCtx, parentID)
+		resp, err := tool.Run(ctx, fantasy.ToolCall{
+			ID:    "call-openai",
+			Name:  "computer",
+			Input: `{"actions":[{"type":"drag","path":[{"x":10,"y":20},{"x":100,"y":200}]}]}`,
+		})
+		require.NoError(t, err)
+		require.True(t, resp.IsError)
+		require.Len(t, calls, 4)
+
+		// Action 0: mouse_move, Action 1: left_mouse_down, Action 2: mouse_move (fails), Action 3: cleanup left_mouse_up
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-0")), calls[0].id)
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-1")), calls[1].id)
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-action-2")), calls[2].id)
+		require.Equal(t, "left_mouse_up", calls[3].action)
+		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-release-mouse-2")), calls[3].id)
+		require.NoError(t, calls[3].ctxErr, "cleanup must run on an uncanceled context")
+		require.True(t, calls[3].hasDL, "cleanup context must have a bounded timeout")
+	})
+}

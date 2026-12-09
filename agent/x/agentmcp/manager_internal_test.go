@@ -2,6 +2,7 @@ package agentmcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
@@ -20,6 +22,7 @@ import (
 
 	"cdr.dev/slog/v3"
 	"cdr.dev/slog/v3/sloggers/slogtest"
+	"github.com/coder/coder/v2/agent/agentchat"
 	"github.com/coder/coder/v2/agent/agentexec"
 	"github.com/coder/coder/v2/agent/usershell"
 	"github.com/coder/coder/v2/codersdk/workspacesdk"
@@ -361,6 +364,66 @@ func TestConnectServer_HTTPConnectsWhenStandaloneSSEHangs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Tools, 1)
 	assert.Equal(t, "echo", result.Tools[0].Name)
+}
+
+func TestManager_CallToolForwardsToolCallIDMeta(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	var gotMeta map[string]any
+	server := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "1.0.0"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name:        "ping",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		gotMeta = req.Params.GetMeta()
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "pong"}},
+		}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	m := NewManager(ctx, slogtest.Make(t, nil), agentexec.DefaultExecer, nil, nil, nil, nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	client, err := m.connectServer(ctx, ServerConfig{
+		Name:      "fake",
+		Transport: "http",
+		URL:       srv.URL,
+	})
+	require.NoError(t, err)
+	m.mu.Lock()
+	m.servers["fake"] = &serverEntry{client: client}
+	m.mu.Unlock()
+
+	toolCallID := uuid.New()
+	api := NewAPI(m)
+	httpHandler := agentchat.Middleware(api.Routes())
+
+	body, err := json.Marshal(workspacesdk.CallMCPToolRequest{ToolName: "fake__ping"})
+	require.NoError(t, err)
+	httpReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/call-tool", bytes.NewReader(body))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(workspacesdk.CoderChatIDHeader, uuid.NewString())
+	httpReq.Header.Set(workspacesdk.CoderToolCallIDHeader, toolCallID.String())
+	rec := httptest.NewRecorder()
+	httpHandler.ServeHTTP(rec, httpReq)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp workspacesdk.CallMCPToolResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Content, 1)
+	require.Equal(t, "pong", resp.Content[0].Text)
+	require.Equal(t, toolCallID.String(), gotMeta["com.coder/tool_call_id"])
+
+	// Without a tool call ID, the meta key is omitted.
+	gotMeta = nil
+	_, err = m.CallTool(ctx, workspacesdk.CallMCPToolRequest{ToolName: "fake__ping"})
+	require.NoError(t, err)
+	_, hasKey := gotMeta["com.coder/tool_call_id"]
+	require.False(t, hasKey)
 }
 
 func TestManager_WaitReloadTimeout(t *testing.T) {
