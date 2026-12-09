@@ -6,16 +6,12 @@ import (
 	"strings"
 
 	"golang.org/x/xerrors"
+
+	"github.com/coder/coder/v2/agent/usershell"
 )
 
-// lexicalPath returns raw as a cleaned, absolute path with ~
-// expanded against the current user's home and symlinks left
-// unresolved.
-func lexicalPath(raw string) (string, error) {
-	return lexicalPathIn(os.UserHomeDir, raw)
-}
-
-// lexicalPathIn is lexicalPath with home injected. home is called
+// lexicalPathIn returns raw as a cleaned, absolute path with ~
+// expanded against home and symlinks left unresolved. home is called
 // only when a ~ prefix needs expanding, so an absolute path resolves
 // even when home is unavailable.
 func lexicalPathIn(home func() (string, error), raw string) (string, error) {
@@ -45,10 +41,11 @@ func lexicalPathIn(home func() (string, error), raw string) (string, error) {
 	return filepath.Clean(raw), nil
 }
 
-// CanonicalizePath returns lexicalPath with symlinks resolved
-// when the target exists.
+// CanonicalizePath returns raw as a cleaned, absolute path with ~
+// expanded against the current user's home and symlinks resolved when
+// the target exists.
 func CanonicalizePath(raw string) (string, error) {
-	return resolveCanonicalPath(os.UserHomeDir, raw)
+	return resolveCanonicalPath(usershell.SystemEnvInfo{}.HomeDir, raw)
 }
 
 // CanonicalizePathIn is CanonicalizePath with ~ expanded against
@@ -57,8 +54,8 @@ func CanonicalizePathIn(home string, raw string) (string, error) {
 	return resolveCanonicalPath(func() (string, error) { return home, nil }, raw)
 }
 
-// resolveCanonicalPath implements both CanonicalizePath and
-// CanonicalizePathIn.
+// resolveCanonicalPath returns raw as a cleaned, absolute path with ~
+// expanded against home and symlinks resolved when the target exists.
 func resolveCanonicalPath(home func() (string, error), raw string) (string, error) {
 	cleaned, err := lexicalPathIn(home, raw)
 	if err != nil {
@@ -78,9 +75,13 @@ func resolveCanonicalPath(home func() (string, error), raw string) (string, erro
 //     allowedRoots is empty (which disables the check).
 //
 // allowedRoots are canonicalized lazily; missing roots are
-// silently skipped so a workspace with no $HOME does not break
-// validation for project-relative roots.
+// silently skipped so validation for project-relative roots still
+// works when the user's home directory cannot be resolved.
 func ValidateSourcePath(canonical string, allowedRoots []string) error {
+	return validateSourcePathWithHome(usershell.SystemEnvInfo{}.HomeDir, canonical, allowedRoots)
+}
+
+func validateSourcePathWithHome(home func() (string, error), canonical string, allowedRoots []string) error {
 	if canonical == "" {
 		return xerrors.New("path is empty")
 	}
@@ -101,7 +102,7 @@ func ValidateSourcePath(canonical string, allowedRoots []string) error {
 	roots := make([]string, 0, len(allowedRoots))
 	seen := make(map[string]struct{}, len(allowedRoots))
 	for _, raw := range allowedRoots {
-		c, err := CanonicalizePath(raw)
+		c, err := resolveCanonicalPath(home, raw)
 		if err != nil {
 			continue
 		}
