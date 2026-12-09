@@ -54,10 +54,9 @@ func CancelToolCall(ctx context.Context, conn workspacesdk.AgentConn, id uuid.UU
 }
 
 // CancelToolCallWithStatus sends the agent a cancel request for tool call id
-// and reports both the resolved tool response and whether the agent still had a
-// record of the call (received). Callers that cannot distinguish "never
-// received" from "agent restarted or forgot an older entry" should check
-// received before treating the response as proof that no changes occurred.
+// and returns the resolved tool response plus whether the agent had a record
+// of the call (received). When received is false, the agent either never saw
+// the call or lost its record (e.g., after a restart or eviction).
 func CancelToolCallWithStatus(ctx context.Context, conn workspacesdk.AgentConn, id uuid.UUID, toolName string) (fantasy.ToolResponse, bool, error) {
 	if !CanCancelToolCall(toolName) {
 		return fantasy.ToolResponse{}, false, xerrors.Errorf("tool %q cannot be canceled on the agent", toolName)

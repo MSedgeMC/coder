@@ -86,13 +86,11 @@ type JournalCompleteResult struct {
 // ToolCallJournal is the persistence seam for durable local tool-call
 // execution.
 //
-// ResolveExisting runs before tool activation and registry checks to inspect
-// any existing row for tc. Under the runner's chat fence it replays completed
-// or expired rows, reports JournalActionFenceLost for committed/canceled rows
-// or fence loss, and resolves dispatched rows that must not run again
-// (at_most_once or past deadline_at) by persisting an expired receipt. It
-// returns (zero, false, nil) only when no row exists or the row is a still-
-// valid resumable dispatched row.
+// ResolveExisting inspects persisted state for tc without registering a new
+// dispatch. It replays completed or expired rows, reports
+// JournalActionFenceLost when ownership was lost or the call is already
+// terminal, and expires dispatched rows that cannot safely re-run. It returns
+// (zero, false, nil) when no row exists or the call is still resumable.
 type ToolCallJournal interface {
 	ResolveExisting(ctx context.Context, tc fantasy.ToolCallContent) (JournalBeginResult, bool, error)
 	Begin(ctx context.Context, tc fantasy.ToolCallContent, tool fantasy.AgentTool, startedAt time.Time) (JournalBeginResult, error)
