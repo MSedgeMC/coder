@@ -20,19 +20,14 @@ import (
 	"github.com/coder/coder/v2/codersdk"
 )
 
-// synthesizePendingToolCancellations builds [Message] inserts that
-// satisfy every outstanding tool call on the chat's last assistant
-// message.
+// synthesizePendingToolCancellations builds [Message] inserts that satisfy
+// every outstanding tool call on the chat's last assistant message.
 //
-// When dynamicOnly is true (requires-action interrupts), only dynamic
-// tool calls receive synthetic cancellation results.
-//
-// When dynamicOnly is false (unowned interrupt, SendMessage direct,
-// queue promotion, EditMessage), any completed or expired receipts in
+// When dynamicOnly is true, only dynamic tool calls receive synthetic
+// cancellation results. When false, any completed or expired receipts in
 // chat_tool_calls for that assistant message are claimed and projected
-// faithfully (preserving promoted attachments, media, visibility splits,
-// provider metadata, and MCP server config IDs), while non-completed
-// calls receive synthetic cancellations and 'canceled' tombstones.
+// faithfully, while non-completed calls receive synthetic cancellations and
+// 'canceled' tombstones.
 //
 // Returns (nil, nil) when there is nothing to close.
 func synthesizePendingToolCancellations(

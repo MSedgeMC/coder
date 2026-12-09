@@ -51,8 +51,8 @@ const (
 	// Chat debug run deletions can cascade into steps with large JSONB
 	// payloads, so they use the same conservative batch size.
 	chatDebugRunsBatchSize = 1000
-	// Terminal chat_tool_calls rows are kept briefly as tombstones and for
-	// debugging, then purged in bounded batches.
+	// Terminal chat_tool_calls rows are kept briefly as tombstones against
+	// late completions and for debugging, then purged in bounded batches.
 	chatToolCallTerminalRetention = 24 * time.Hour
 	chatToolCallsBatchSize        = 5000
 	// Chat search tsvector backfill is capped at 5 batches of 10k

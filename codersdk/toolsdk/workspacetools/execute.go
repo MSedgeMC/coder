@@ -112,11 +112,10 @@ type ExecuteRequest struct {
 	// Names supplies the tool names used in follow-up hints.
 	Names ToolNames
 	// StartedAt, when non-zero, overrides the local wall-clock start time used
-	// to compute WallDurationMs (for example on retry of an already-dispatched
-	// command).
+	// to compute WallDurationMs.
 	StartedAt time.Time
-	// RemainingTimeout, when non-nil, bounds the foreground command wait
-	// duration instead of restarting the full declared timeout on retry.
+	// RemainingTimeout, when non-nil, clamps the foreground command wait
+	// duration to the remaining call budget.
 	RemainingTimeout *time.Duration
 }
 

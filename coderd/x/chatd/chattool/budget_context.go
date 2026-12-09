@@ -7,15 +7,14 @@ import (
 
 type toolCallBudgetContextKey struct{}
 
-// ToolCallBudget carries per-call durable timing metadata from the tool-call
-// journal into individual tool handlers (execute, process_output, wait_agent,
-// acp_wait_agent).
+// ToolCallBudget carries per-call durable timing metadata for a tool
+// invocation.
 type ToolCallBudget struct {
 	// DispatchedAt is the database timestamp of the call's first dispatch.
 	DispatchedAt time.Time
-	// RemainingDeclared is the remaining declared wait/command duration
-	// computed as deadline_at - headroom - db_now. It may be zero or negative
-	// if only headroom remains.
+	// RemainingDeclared is the remaining declared wait or command duration
+	// (deadline_at - headroom - db_now). It may be zero or negative when only
+	// headroom remains.
 	RemainingDeclared time.Duration
 	// HasRemainingDeclared reports whether RemainingDeclared is set.
 	HasRemainingDeclared bool

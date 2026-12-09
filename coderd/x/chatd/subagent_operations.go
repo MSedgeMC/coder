@@ -35,7 +35,7 @@ type subagentAwaitOutcome struct {
 }
 
 // checkSubagentImmediate performs a single non-blocking completion check when
-// a wait_agent call resumes with zero remaining declared budget.
+// remaining wait budget is exhausted.
 func (p *Server) checkSubagentImmediate(
 	ctx context.Context,
 	parent database.Chat,

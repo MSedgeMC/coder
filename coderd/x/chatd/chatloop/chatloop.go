@@ -1638,8 +1638,8 @@ func (b *toolBatch) runOneWithJournal(
 		Input: tc.Input,
 	})
 
-	// Branch 1: Outer task context canceled (Stop, Edit, 15m task timer, shutdown).
-	// Leave journal row in 'dispatched' so original deadline_at is preserved on retry.
+	// Outer task context canceled: leave the journal row in 'dispatched' so
+	// its original deadline_at is preserved on retry.
 	if journalActive && taskCtx.Err() != nil {
 		if err != nil {
 			result.Result = fantasy.ToolResultOutputContentError{Error: err}
@@ -1649,7 +1649,7 @@ func (b *toolBatch) runOneWithJournal(
 		return outcome, err
 	}
 
-	// Branch 2: Per-call budget expired while outer taskCtx is still alive.
+	// Per-call budget expired while the outer task context is still alive.
 	if journalActive && errors.Is(context.Cause(runCtx), ErrToolBudgetExceeded) {
 		completedAt := clockNow(b.opts.Clock)
 		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
@@ -1678,8 +1678,8 @@ func (b *toolBatch) runOneWithJournal(
 		return outcome, nil
 	}
 
-	// Branch 3: Direct Go error while contexts are alive (e.g. spawn_agent *dispatch.Error).
-	// Do NOT journal so typed error dispatch handling stays intact.
+	// Direct Go error while contexts are alive (e.g., hook dispatch errors):
+	// do not journal so typed error handling stays intact.
 	if err != nil {
 		result.Result = fantasy.ToolResultOutputContentError{
 			Error: err,
@@ -1694,7 +1694,7 @@ func (b *toolBatch) runOneWithJournal(
 		return outcome, err
 	}
 
-	// Branch 4: Clean completion. Normalize once before journaling and returning.
+	// Normalize once before journaling and returning.
 	normalizedResp := resp
 	content := resp.Content
 	if truncated, didTruncate := TruncateToolResultText(content, b.maxResultBytes); didTruncate {

@@ -149,11 +149,11 @@ type ProjectedToolMessage struct {
 	Content    pqtype.NullRawMessage
 }
 
-// ProjectToolResultMessages converts ordered local tool results into the exact
-// chat_messages rows persisted on commit, interrupt, and cancellation paths:
-//  1. An optional leading assistant row (visibility='both') containing all
-//     promoted file attachments from ClientMetadata in call order (when
-//     includePromotedAttachments is true).
+// ProjectToolResultMessages converts ordered local tool results into
+// chat_messages rows:
+//  1. When includePromotedAttachments is true and any result carries promoted
+//     file attachments in ClientMetadata, a leading assistant row
+//     (visibility='both') containing those files in call order.
 //  2. Per-call tool rows in call order: when UserResultFromMetadata is
 //     non-empty, a visibility='user' row followed by a visibility='model' row;
 //     otherwise a single visibility='both' row.

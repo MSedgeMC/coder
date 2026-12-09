@@ -35,14 +35,24 @@ const (
 	recoveryClassReplayable   = "replayable"
 	recoveryClassAtMostOnce   = "at_most_once"
 
-	defaultToolBudget            = 15 * time.Minute
-	toolBudgetHeadroom           = 2 * time.Minute
-	workspaceCreateStartBudget   = 25 * time.Minute
-	workspaceStopBudget          = 22 * time.Minute
-	computerMinBudget            = 5 * time.Minute
-	advisorHeadroom              = 5 * time.Minute
-	journalPersistTimeout        = 5 * time.Second
-	maxBudgetDuration            = 24 * time.Hour * 365
+	// Per-call durability budgets and headroom.
+	defaultToolBudget  = 15 * time.Minute
+	toolBudgetHeadroom = 2 * time.Minute
+	// Covers workspace build (10m) + agent connect (2m) + startup scripts (10m)
+	// plus headroom.
+	workspaceCreateStartBudget = 25 * time.Minute
+	// Covers waiting on an in-progress build (10m) + stop build (10m) plus headroom.
+	workspaceStopBudget = 22 * time.Minute
+	// Floor for desktop actions with no explicit wait.
+	computerMinBudget = 5 * time.Minute
+	// Added to stream silence timeout for advisor model calls.
+	advisorHeadroom = 5 * time.Minute
+	// Bounds detached DB/agent writes during completion, expiry, and cancel.
+	journalPersistTimeout = 5 * time.Second
+	// Caps duration arithmetic so large user-supplied timeouts cannot overflow
+	// int64 nanoseconds or Postgres interval bounds.
+	maxBudgetDuration = 24 * time.Hour * 365
+	// Mirrors chattool.computerUseMaxDurationSeconds (300s) in milliseconds.
 	computerUseMaxDurationMillis = 300 * 1000
 )
 
@@ -366,7 +376,7 @@ func (j *dbToolCallJournal) Begin(
 	}
 
 	// Zero rows returned: either the row already exists (replay/resume) or the
-	// FOR SHARE fence on chats failed (ownership/status/history_version changed).
+	// FOR SHARE fence on chats failed (ownership, status, or history_version changed).
 	existing, err := j.store.GetChatToolCallByID(ctx, callID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return chatloop.JournalBeginResult{
@@ -472,8 +482,8 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 		}, nil
 	}
 
-	// CAS updated 0 rows: re-read to determine whether another worker finalized
-	// the call or whether it was canceled/committed.
+	// CAS updated 0 rows: re-read to see if another worker finalized the call
+	// or if it was already canceled or committed.
 	existing, err := j.store.GetChatToolCallByID(persistCtx, state.id)
 	if err != nil {
 		return chatloop.JournalCompleteResult{}, xerrors.Errorf("reload chat tool call after CAS miss: %w", err)

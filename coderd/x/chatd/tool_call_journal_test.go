@@ -882,7 +882,7 @@ func TestToolCallJournal_InFlightBudgetExpiryAndStarvedChatFullBudget(t *testing
 			observedRemaining = budget.RemainingDeclared
 			<-callCtx.Done()
 			// Even if the tool swallows context cancellation into a generic error,
-			// Branch 2 must discard it and persist the canonical wait expiry result.
+			// budget expiry must discard it and persist the canonical wait timeout result.
 			return fantasy.NewTextErrorResponse("swallowed"), nil
 		},
 	}
