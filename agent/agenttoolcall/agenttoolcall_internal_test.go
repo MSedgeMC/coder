@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -356,4 +357,84 @@ func TestMidBodyUploadWithConcurrentCancelDeterministic(t *testing.T) {
 	r.ServeHTTP(rw, req)
 	require.Equal(t, http.StatusConflict, rw.Code)
 	require.EqualValues(t, 1, runs.Load())
+}
+
+func TestAggregateBodyBudgetEvictsOldestAndPreservesSmallEntries(t *testing.T) {
+	t.Parallel()
+	ctx := testutil.Context(t, testutil.WaitShort)
+	clock := quartz.NewMock(t)
+	table := New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {},
+		WithMaxSavedBodyBytes(256, 300),
+	)
+
+	var runs atomic.Int64
+	r := chi.NewRouter()
+	r.Use(agentchat.Middleware, table.Middleware)
+	r.Post("/api/v0/mcp/call-tool", func(rw http.ResponseWriter, req *http.Request) {
+		runs.Add(1)
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			httpapi.Write(req.Context(), rw, http.StatusBadRequest, codersdk.Response{Message: err.Error()})
+			return
+		}
+		httpapi.Write(req.Context(), rw, http.StatusOK, codersdk.Response{Message: string(body)})
+	})
+
+	chatID := uuid.New()
+	post := func(id uuid.UUID, msg string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/mcp/call-tool", strings.NewReader(msg))
+		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
+		rw := httptest.NewRecorder()
+		r.ServeHTTP(rw, req)
+		return rw
+	}
+
+	// Entry 1 (~220 bytes JSON) fits under per-entry (256) and aggregate (300).
+	id1 := uuid.New()
+	msg1 := strings.Repeat("a", 200)
+	rw := post(id1, msg1)
+	require.Equal(t, http.StatusOK, rw.Code)
+
+	// Entry 2 (~120 bytes JSON) pushes aggregate past 300: evicts entry 1's body
+	// while retaining entry 2's full response.
+	id2 := uuid.New()
+	msg2 := strings.Repeat("b", 100)
+	rw = post(id2, msg2)
+	require.Equal(t, http.StatusOK, rw.Code)
+
+	// Small entry 3 (like StartProcess) also fits and keeps its full response.
+	id3 := uuid.New()
+	rw = post(id3, "proc-123")
+	require.Equal(t, http.StatusOK, rw.Code)
+
+	// Retry of entry 3 gets its real 200 OK body, not an eviction error.
+	rw = post(id3, "ignored")
+	require.Equal(t, http.StatusOK, rw.Code)
+	var resp3 codersdk.Response
+	require.NoError(t, json.Unmarshal(rw.Body.Bytes(), &resp3))
+	require.Equal(t, "proc-123", resp3.Message)
+
+	// Retry of evicted entry 1 still does NOT re-execute the handler.
+	rw = post(id1, "ignored")
+	require.Equal(t, http.StatusConflict, rw.Code)
+	var resp1 codersdk.Response
+	require.NoError(t, json.Unmarshal(rw.Body.Bytes(), &resp1))
+	require.Contains(t, resp1.Message, "evicted from the replay cache")
+	require.EqualValues(t, 3, runs.Load())
+
+	table.mu.Lock()
+	require.LessOrEqual(t, table.savedBodyBytes, 300)
+	table.mu.Unlock()
+
+	// Advancing past forgetAfter and adding a new entry reclaims expired bytes.
+	clock.Advance(forgetAfter + time.Second)
+	id4 := uuid.New()
+	rw = post(id4, "after-expiry")
+	require.Equal(t, http.StatusOK, rw.Code)
+
+	table.mu.Lock()
+	require.Len(t, table.entries, 1)
+	require.Equal(t, len(table.entries[key{chatID: chatID, id: id4}].resp.Body), table.savedBodyBytes)
+	table.mu.Unlock()
 }

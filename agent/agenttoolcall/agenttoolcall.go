@@ -40,6 +40,8 @@ type key struct {
 
 type entry struct {
 	expiresAt time.Time
+	seq       uint64 // monotonic completion order for evicting oldest retained bodies under aggregate budget
+	evicted   bool
 	running   bool
 	canceled  bool
 	aborted   bool
@@ -83,6 +85,7 @@ type Table struct {
 	mu                     sync.Mutex
 	entries                map[key]*entry
 	savedBodyBytes         int
+	completedSeq           uint64
 	beforeRunHook          func() // test-only hook invoked after inserting an entry and before checking e.canceled
 	onWaitHook             func() // test-only hook invoked just before a duplicate caller blocks on e.done
 	onCancelMarkedHook     func() // test-only hook invoked after handleCancel marks e.canceled and unlocks t.mu
@@ -342,13 +345,15 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 				"Tool call failed with an internal error. Its outcome is unknown.")
 		case bodyTracker != nil && bodyTracker.readErr != nil && (!rec.wroteHeader || rec.status >= http.StatusBadRequest):
 			dropEntry = true
+		case runCtx.Err() != nil && (!rec.wroteHeader || rec.status >= http.StatusBadRequest):
+			// The request was interrupted before returning a 2xx response. Cache
+			// an explicit indeterminate conflict instead of a raw 502/500/408 so a
+			// retry does not misread an ambiguous side effect as a clean failure.
+			resp = syntheticResponse(runCtx, http.StatusConflict,
+				"Tool call was interrupted before it finished. Its outcome is unknown.")
 		case !rec.wroteHeader:
-			if runCtx.Err() != nil {
-				resp = syntheticResponse(runCtx, http.StatusConflict, "Tool call was canceled.")
-			} else {
-				resp = syntheticResponse(runCtx, http.StatusInternalServerError,
-					"Tool call returned without writing a response. Its outcome is unknown.")
-			}
+			resp = syntheticResponse(runCtx, http.StatusInternalServerError,
+				"Tool call returned without writing a response. Its outcome is unknown.")
 		default:
 			resp = rec.savedResponse()
 		}
@@ -369,14 +374,25 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 				aborted = true
 			}
 		} else {
+			t.completedSeq++
+			e.seq = t.completedSeq
 			cachedResp := resp
-			if len(resp.Body) > t.maxSavedBodyBytes || t.savedBodyBytes+len(resp.Body) > t.maxTotalSavedBodyBytes {
+			if len(resp.Body) > t.maxSavedBodyBytes {
 				// Return the full response to the first caller while retaining
 				// a compact terminal receipt so repeats never re-execute the
 				// call and agent memory stays bounded.
 				firstResp = resp
 				cachedResp = syntheticResponse(runCtx, http.StatusConflict,
 					"Tool call completed, but its response was too large to retain for replay.")
+				e.evicted = true
+			} else if t.savedBodyBytes+len(resp.Body) > t.maxTotalSavedBodyBytes {
+				t.evictOldestBodiesLocked(runCtx, len(resp.Body))
+				if t.savedBodyBytes+len(resp.Body) > t.maxTotalSavedBodyBytes {
+					firstResp = resp
+					cachedResp = syntheticResponse(runCtx, http.StatusConflict,
+						"Tool call completed, but its response was too large to retain for replay.")
+					e.evicted = true
+				}
 			}
 			e.resp = cachedResp
 			t.savedBodyBytes += len(cachedResp.Body)
@@ -388,6 +404,38 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 	next.ServeHTTP(rec, req)
 	finished = true
 	return false, workspacesdk.CancelToolCallResponse{}, rec
+}
+
+// evictOldestBodiesLocked replaces the oldest completed entries' retained
+// bodies with compact terminal receipts until adding incomingBytes fits within
+// t.maxTotalSavedBodyBytes (or no further shrinkable entries remain). Entries
+// stay in t.entries so repeats never re-execute completed tool calls.
+// t.mu must be held.
+func (t *Table) evictOldestBodiesLocked(ctx context.Context, incomingBytes int) {
+	evictedResp := syntheticResponse(ctx, http.StatusConflict,
+		"Tool call completed, but its response was evicted from the replay cache.")
+	evictedSize := len(evictedResp.Body)
+	for t.savedBodyBytes+incomingBytes > t.maxTotalSavedBodyBytes {
+		var oldest *entry
+		for _, candidate := range t.entries {
+			if candidate.running || candidate.evicted || !candidate.resp.Received {
+				continue
+			}
+			if len(candidate.resp.Body) <= evictedSize {
+				continue
+			}
+			if oldest == nil || candidate.seq < oldest.seq {
+				oldest = candidate
+			}
+		}
+		if oldest == nil {
+			return
+		}
+		t.savedBodyBytes -= len(oldest.resp.Body)
+		oldest.resp = evictedResp
+		oldest.evicted = true
+		t.savedBodyBytes += evictedSize
+	}
 }
 
 // Routes returns the handler for POST /{id}/cancel.
@@ -445,6 +493,9 @@ func (t *Table) handleCancel(rw http.ResponseWriter, r *http.Request) {
 	case <-ctx.Done():
 		return
 	}
+	t.mu.Lock()
+	resp := e.resp
+	t.mu.Unlock()
 	t.cancel(ctx, chat.ID, id)
-	httpapi.Write(ctx, rw, http.StatusOK, e.resp)
+	httpapi.Write(ctx, rw, http.StatusOK, resp)
 }

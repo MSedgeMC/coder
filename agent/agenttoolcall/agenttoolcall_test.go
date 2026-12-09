@@ -430,7 +430,7 @@ func TestUnwrittenResponseNeverCaches200(t *testing.T) {
 	rw := httptest.NewRecorder()
 	r.ServeHTTP(rw, req)
 	require.Equal(t, http.StatusConflict, rw.Code)
-	require.Contains(t, message(t, rw.Body.Bytes()), "canceled")
+	require.Contains(t, message(t, rw.Body.Bytes()), "interrupted")
 	require.EqualValues(t, 1, runs.Load())
 }
 
@@ -511,29 +511,38 @@ func TestHandleCancelCancelsDetachedHandler(t *testing.T) {
 
 func TestNonDetachedRoutesCancelOnCallerDisconnect(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"/api/v0/mcp/call-tool", "/api/v0/desktop/action"} {
-		t.Run(path, func(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		status int
+		msg    string
+	}{
+		{path: "/api/v0/mcp/call-tool", status: http.StatusBadGateway, msg: "MCP tool call failed: context canceled"},
+		{path: "/api/v0/desktop/action", status: http.StatusInternalServerError, msg: "Left click failed: context canceled"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
 			ctx := testutil.Context(t, testutil.WaitShort)
 			clock := quartz.NewMock(t)
 			table := agenttoolcall.New(ctx, clock, func(context.Context, uuid.UUID, uuid.UUID) {})
 
+			var runs atomic.Int64
 			started := make(chan struct{}, 1)
 			handlerErr := make(chan error, 1)
 			r := chi.NewRouter()
 			r.Use(agentchat.Middleware, table.Middleware)
-			r.Post(path, func(rw http.ResponseWriter, req *http.Request) {
+			r.Post(tc.path, func(rw http.ResponseWriter, req *http.Request) {
+				runs.Add(1)
 				started <- struct{}{}
 				<-req.Context().Done()
 				handlerErr <- req.Context().Err()
-				httpapi.Write(context.WithoutCancel(req.Context()), rw, http.StatusRequestTimeout, codersdk.Response{Message: "canceled"})
+				httpapi.Write(context.WithoutCancel(req.Context()), rw, tc.status, codersdk.Response{Message: tc.msg})
 			})
 
 			chatID, id := uuid.New(), uuid.New()
 			reqCtx, cancel := context.WithCancel(ctx)
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
-				req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, path, strings.NewReader(`{}`))
+				req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, tc.path, strings.NewReader(`{}`))
 				req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 				req.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
 				rw := httptest.NewRecorder()
@@ -546,13 +555,16 @@ func TestNonDetachedRoutesCancelOnCallerDisconnect(t *testing.T) {
 			require.True(t, errors.Is(testutil.RequireReceive(ctx, t, handlerErr), context.Canceled))
 			testutil.RequireReceive(ctx, t, done)
 
-			// Retry receives the cached failure without re-running the handler.
-			retryReq := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(`{}`))
+			// Retry receives an indeterminate 409 Conflict instead of the raw
+			// 502/500 error, and never re-runs the handler.
+			retryReq := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.path, strings.NewReader(`{}`))
 			retryReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 			retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())
 			retryRW := httptest.NewRecorder()
 			r.ServeHTTP(retryRW, retryReq)
-			require.Equal(t, http.StatusRequestTimeout, retryRW.Code)
+			require.Equal(t, http.StatusConflict, retryRW.Code)
+			require.Contains(t, message(t, retryRW.Body.Bytes()), "outcome is unknown")
+			require.EqualValues(t, 1, runs.Load())
 		})
 	}
 }
