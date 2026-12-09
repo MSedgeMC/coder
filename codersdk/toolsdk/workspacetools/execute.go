@@ -111,6 +111,13 @@ type ExecuteRequest struct {
 	Env map[string]string
 	// Names supplies the tool names used in follow-up hints.
 	Names ToolNames
+	// StartedAt, when non-zero, overrides the local wall-clock start time used
+	// to compute WallDurationMs (for example on retry of an already-dispatched
+	// command).
+	StartedAt time.Time
+	// RemainingTimeout, when non-nil, bounds the foreground command wait
+	// duration instead of restarting the full declared timeout on retry.
+	RemainingTimeout *time.Duration
 }
 
 // Execute runs a command in the workspace through the agent's process
@@ -180,10 +187,23 @@ func Execute(ctx context.Context, conn workspacesdk.AgentConn, req ExecuteReques
 		)
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitTimeout := timeout
+	if req.RemainingTimeout != nil {
+		if *req.RemainingTimeout < waitTimeout {
+			waitTimeout = *req.RemainingTimeout
+		}
+		if waitTimeout < 0 {
+			waitTimeout = 0
+		}
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 
 	start := time.Now()
+	if !req.StartedAt.IsZero() {
+		start = req.StartedAt
+	}
 	resp, err := conn.StartProcess(cmdCtx, workspacesdk.StartProcessRequest{
 		Command:    command,
 		WorkDir:    req.WorkDir,
@@ -196,7 +216,11 @@ func Execute(ctx context.Context, conn workspacesdk.AgentConn, req ExecuteReques
 	}
 
 	result := waitForProcess(cmdCtx, ctx, conn, resp.ID, timeout, req.Names)
-	result.WallDurationMs = time.Since(start).Milliseconds()
+	wallDuration := time.Since(start)
+	if wallDuration < 0 {
+		wallDuration = 0
+	}
+	result.WallDurationMs = wallDuration.Milliseconds()
 	if note := detectFileDump(command, req.Names); note != "" {
 		result.Note = note
 	}
@@ -222,6 +246,9 @@ type ProcessOutputRequest struct {
 	WaitTimeout *string
 	// MaxWait, when positive, rejects longer wait timeouts.
 	MaxWait time.Duration
+	// RemainingWait, when non-nil, clamps the blocking wait duration so retries
+	// stay within the call's remaining budget.
+	RemainingWait *time.Duration
 }
 
 // ProcessOutput retrieves a tracked process's output. A returned error
@@ -241,6 +268,14 @@ func ProcessOutput(ctx context.Context, conn workspacesdk.AgentConn, req Process
 	}
 	if req.MaxWait > 0 && timeout > req.MaxWait {
 		return ExecuteResult{}, xerrors.Errorf("wait_timeout %s exceeds the maximum of %s", timeout, req.MaxWait)
+	}
+	if req.RemainingWait != nil {
+		if *req.RemainingWait < timeout {
+			timeout = *req.RemainingWait
+		}
+		if timeout < 0 {
+			timeout = 0
+		}
 	}
 
 	var opts *workspacesdk.ProcessOutputOptions

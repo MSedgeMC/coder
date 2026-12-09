@@ -597,7 +597,7 @@ func (s *taskStarter) cancelDeletedToolCalls(
 	for i := range deleted {
 		deleted[i].Deleted = false
 	}
-	calls, ids := s.cancelableToolCallsFromHistory(ctx, chat, deleted)
+	calls, ids, _ := s.cancelableToolCallsFromHistory(ctx, chat, deleted)
 	s.cancelUnresolvedToolCalls(ctx, chat, calls, ids)
 	return nil
 }
@@ -1156,6 +1156,22 @@ func (s *taskStarter) executeLocalTools(
 			}
 		}
 		toolCallIDs := chattool.ToolCallIDs(input.ChatID, decision.toolCallMessageID, decision.localToolCalls)
+		var journal chatloop.ToolCallJournal
+		if !exclusiveRejected && decision.toolCallMessageID > 0 {
+			journal = newDBToolCallJournal(
+				s.opts.Store,
+				s.opts.Clock,
+				s.opts.Logger,
+				prepared.Chat,
+				input.RunnerID,
+				input.HistoryVersion,
+				decision.toolCallMessageID,
+				toolCallIDs,
+				prepared.ToolNameToConfigID,
+				s.server.streamSilenceTimeout,
+				s.server.agentConnFn,
+			)
+		}
 		outcome, err = chatloop.ExecuteLocalTools(ctx, chatloop.ExecuteLocalToolsOptions{
 			Tools:              prepared.Tools,
 			ActiveTools:        prepared.ActiveTools,
@@ -1176,6 +1192,7 @@ func (s *taskStarter) executeLocalTools(
 				}
 				return ctx
 			},
+			Journal:            journal,
 			Stages:             s.server.stages,
 			StageModel:         prepared.StageModel,
 			PublishMessagePart: attempt.publish,
@@ -1232,7 +1249,8 @@ func (s *taskStarter) executeLocalTools(
 		postCommitErr = chathooks.GenerationDispatchError(agenthooks.EventPostToolUse, postDispatchErr)
 	}
 	return s.commitGenerationStep(ctx, machine, input, attempt.number, generationActionExecuteLocalTools, messages, generationCommitHooks{
-		PostCommitError: postCommitErr,
+		PostCommitError:   postCommitErr,
+		ToolCallMessageID: decision.toolCallMessageID,
 	})
 }
 
@@ -1530,7 +1548,8 @@ func (s *taskStarter) openGenerationAttempt(
 }
 
 type generationCommitHooks struct {
-	PostCommitError error
+	PostCommitError   error
+	ToolCallMessageID int64
 }
 
 func (s *taskStarter) commitGenerationStep(
@@ -1569,7 +1588,7 @@ func (s *taskStarter) commitGenerationStep(
 		attribute.String(chatloop.AttrGenerationAction, string(kind)),
 		attribute.Int64(chatloop.AttrGenerationAttempt, attempt),
 	)
-	committed, err := machine.Update(commitCtx, func(tx *chatstate.Tx, _ database.Store, snapshot *chatstate.ChatSnapshot) error {
+	committed, err := machine.Update(commitCtx, func(tx *chatstate.Tx, store database.Store, snapshot *chatstate.ChatSnapshot) error {
 		if _, err := verifyLockedGenerationFence(snapshot, input, requireGenerationAttempt(attempt)); err != nil {
 			return xerrors.Errorf("verify generation fence: %w", err)
 		}
@@ -1579,6 +1598,14 @@ func (s *taskStarter) commitGenerationStep(
 			ConsumeCompactionRequest: messages.ConsumeCompactionRequest,
 		}); err != nil {
 			return xerrors.Errorf("tx.CommitStep: %w", err)
+		}
+		if commitHooks.ToolCallMessageID > 0 {
+			if err := store.CommitChatToolCallsByMessage(commitCtx, database.CommitChatToolCallsByMessageParams{
+				ChatID:    input.ChatID,
+				MessageID: commitHooks.ToolCallMessageID,
+			}); err != nil {
+				return xerrors.Errorf("commit chat tool calls: %w", err)
+			}
 		}
 		// The fail-closed hook error must commit atomically with the
 		// step; a separate commit races the runner and can be dropped

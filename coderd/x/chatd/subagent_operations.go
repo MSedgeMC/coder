@@ -34,6 +34,34 @@ type subagentAwaitOutcome struct {
 	timedOut bool
 }
 
+// checkSubagentImmediate performs a single non-blocking completion check when
+// a wait_agent call resumes with zero remaining declared budget.
+func (p *Server) checkSubagentImmediate(
+	ctx context.Context,
+	parent database.Chat,
+	targetChatID uuid.UUID,
+) (subagentAwaitOutcome, error) {
+	isDescendant, err := isSubagentDescendant(ctx, p.db, parent.ID, targetChatID)
+	if err != nil {
+		return subagentAwaitOutcome{}, xerrors.Errorf("failed to verify subagent relationship: %v", err)
+	}
+	if !isDescendant {
+		return subagentAwaitOutcome{}, ErrSubagentNotDescendant
+	}
+	checkedChat, checkedReport, done, checkErr := p.checkSubagentCompletion(ctx, targetChatID)
+	if checkErr != nil {
+		return subagentAwaitOutcome{}, checkErr
+	}
+	if !done {
+		return subagentAwaitOutcome{chat: checkedChat, timedOut: true}, nil
+	}
+	finalChat, finalReport, err := handleSubagentDone(checkedChat, checkedReport)
+	if err != nil {
+		return subagentAwaitOutcome{}, err
+	}
+	return subagentAwaitOutcome{chat: finalChat, report: finalReport}, nil
+}
+
 func (p *Server) awaitSubagent(
 	ctx context.Context,
 	parent database.Chat,

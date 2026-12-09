@@ -66,7 +66,19 @@ func (p *acpWaitPreview) update(parts []acpTranscriptPart) error {
 func (t acpToolset) wait(ctx context.Context, args acpWaitArgs, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	timeout := defaultACPWaitTimeout
 	if args.TimeoutSeconds != nil {
-		timeout = time.Duration(*args.TimeoutSeconds) * time.Second
+		if *args.TimeoutSeconds <= 0 {
+			timeout = 0
+		} else {
+			timeout = clampSecondsToDuration(*args.TimeoutSeconds)
+		}
+	}
+	if budget, ok := chattool.ToolCallBudgetFromContext(ctx); ok && budget.HasRemainingDeclared {
+		if budget.RemainingDeclared < timeout {
+			timeout = budget.RemainingDeclared
+		}
+		if timeout < 0 {
+			timeout = 0
+		}
 	}
 	session, err := (acpSessionArgs{HarnessID: args.HarnessID, SessionID: args.SessionID, WorkingDirectory: args.WorkingDirectory}).sessionRef()
 	if err != nil {

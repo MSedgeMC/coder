@@ -855,6 +855,12 @@ func (tx *Tx) EditMessage(input EditMessageInput) (EditMessageResult, error) {
 	}); err != nil {
 		return EditMessageResult{}, xerrors.Errorf("soft-delete suffix: %w", err)
 	}
+	if err := tx.store.CancelChatToolCallsForChatAfterMessage(tx.ctx, database.CancelChatToolCallsForChatAfterMessageParams{
+		ChatID:       tx.chatID,
+		MinMessageID: target.ID,
+	}); err != nil {
+		return EditMessageResult{}, xerrors.Errorf("cancel chat tool calls after edited message: %w", err)
+	}
 	cancels, err := synthesizePendingToolCancellations(tx.ctx, tx.store, chat, "Tool execution interrupted by message edit", false)
 	if err != nil {
 		return EditMessageResult{}, err

@@ -19,6 +19,7 @@ import (
 	"github.com/coder/coder/v2/coderd/util/ptr"
 	"github.com/coder/coder/v2/coderd/x/agenthooks/dispatch"
 	"github.com/coder/coder/v2/coderd/x/chatd/chatprovider"
+	"github.com/coder/coder/v2/coderd/x/chatd/chattool"
 	"github.com/coder/coder/v2/codersdk"
 )
 
@@ -493,11 +494,21 @@ func (p *Server) subagentTools(
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				timeout := defaultSubagentWaitTimeout
-				if args.TimeoutSeconds != nil {
-					timeout = time.Duration(*args.TimeoutSeconds) * time.Second
+				if args.TimeoutSeconds != nil && *args.TimeoutSeconds > 0 {
+					timeout = clampSecondsToDuration(*args.TimeoutSeconds)
+				}
+				if budget, ok := chattool.ToolCallBudgetFromContext(ctx); ok && budget.HasRemainingDeclared {
+					if budget.RemainingDeclared < timeout {
+						timeout = budget.RemainingDeclared
+					}
 				}
 				targetChatInfo := p.subagentTargetChatInfo(ctx, targetChatID, "wait")
-				outcome, err := p.awaitSubagent(ctx, currentChat(), targetChatID, timeout)
+				var outcome subagentAwaitOutcome
+				if timeout <= 0 {
+					outcome, err = p.checkSubagentImmediate(ctx, currentChat(), targetChatID)
+				} else {
+					outcome, err = p.awaitSubagent(ctx, currentChat(), targetChatID, timeout)
+				}
 				if statusErr, ok := errors.AsType[*subagentStatusError](err); ok {
 					return toolJSONResponse(subagentAwaitStatusErrorResult(statusErr)), nil
 				}

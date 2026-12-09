@@ -186,6 +186,9 @@ type ExecuteLocalToolsOptions struct {
 	BillingRecorder ToolBillingRecorder
 	// ToolCallContext returns the context to run tc with. Optional.
 	ToolCallContext func(ctx context.Context, tc fantasy.ToolCallContent) context.Context
+	// Journal durably tracks local tool-call dispatches, deadlines, and
+	// completed results across retries and pod crashes. Optional.
+	Journal ToolCallJournal
 
 	Stages     *StageTracer
 	StageModel StageModel
@@ -665,7 +668,10 @@ func ExecuteLocalTools(ctx context.Context, opts ExecuteLocalToolsOptions) (Pers
 	}
 
 	batchStart := clockNow(opts.Clock)
-	toolExecutions := newToolBatch(opts, provider, modelName).run(ctx, localCalls, batchStart)
+	toolExecutions, batchErr := newToolBatch(opts, provider, modelName).runWithErr(ctx, localCalls, batchStart)
+	if batchErr != nil {
+		return PersistedStep{}, batchErr
+	}
 	for _, execution := range toolExecutions {
 		tr := execution.content
 		completedAt := execution.interval.End
@@ -1224,6 +1230,7 @@ func metadataResponseID(metadata fantasy.ProviderMetadata) string {
 type toolExecutionResult struct {
 	content  fantasy.ToolResultContent
 	interval BilledInterval
+	fatalErr error
 }
 
 type toolBatch struct {
@@ -1271,6 +1278,11 @@ func newToolBatch(opts ExecuteLocalToolsOptions, provider, model string) *toolBa
 }
 
 func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallContent, batchStart time.Time) []toolExecutionResult {
+	executions, _ := b.runWithErr(ctx, localToolCalls, batchStart)
+	return executions
+}
+
+func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.ToolCallContent, batchStart time.Time) ([]toolExecutionResult, error) {
 	observed := b.opts.ObservedToolCalls
 	if observed == nil {
 		observed = localToolCalls
@@ -1279,7 +1291,7 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 
 	recorder := b.opts.BillingRecorder
 	executions := make([]toolExecutionResult, len(localToolCalls))
-	runCall := func(i int, tc fantasy.ToolCallContent) {
+	runCall := func(i int, tc fantasy.ToolCallContent, startedAt time.Time) {
 		// Started only if the tool runs, so rejected calls record no stage.
 		var toolSpan *StageSpan
 		startRun := func(ctx context.Context) context.Context {
@@ -1291,10 +1303,11 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 			return toolCtx
 		}
 		var execErr error
+		var outcome runOneOutcome
 		defer func() {
 			if r := recover(); r != nil {
 				execErr = xerrors.Errorf("tool panicked: %v", r)
-				executions[i].content = fantasy.ToolResultContent{
+				outcome.content = fantasy.ToolResultContent{
 					ToolCallID: tc.ToolCallID,
 					ToolName:   tc.ToolName,
 					Result: fantasy.ToolResultOutputContentError{
@@ -1302,12 +1315,20 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 					},
 				}
 			}
-			// Record when this tool completed (or panicked).
-			// Captured per call so parallel tools get
-			// accurate individual completion times.
-			completedAt := clockNow(b.opts.Clock)
+			executions[i].content = outcome.content
+			executions[i].fatalErr = outcome.fatalErr
+			if !outcome.startedAt.IsZero() {
+				executions[i].interval.Start = outcome.startedAt
+				if recorder != nil {
+					recorder.RecordStart(i, outcome.startedAt)
+				}
+			}
+			completedAt := outcome.completedAt
+			if completedAt.IsZero() {
+				completedAt = clockNow(b.opts.Clock)
+			}
 			executions[i].interval.End = completedAt
-			if recorder != nil {
+			if recorder != nil && outcome.fatalErr == nil {
 				recorder.RecordComplete(i, completedAt)
 			}
 			toolSpan.End(toolSpanError(execErr, executions[i].content))
@@ -1316,7 +1337,7 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 		if b.opts.ToolCallContext != nil {
 			callCtx = b.opts.ToolCallContext(ctx, tc)
 		}
-		executions[i].content, execErr = b.runOne(callCtx, tc, startRun)
+		outcome, execErr = b.runOneWithJournal(callCtx, tc, startedAt, startRun)
 	}
 	// SerialToolCalls run in call order after concurrent siblings settle, so
 	// order-sensitive state observes final sibling outcomes.
@@ -1334,10 +1355,16 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runCall(i, tc)
+			runCall(i, tc, batchStart)
 		}()
 	}
 	wg.Wait()
+
+	for i := range executions {
+		if !slices.Contains(serialIndexes, i) && executions[i].fatalErr != nil {
+			return nil, executions[i].fatalErr
+		}
+	}
 
 	// Reconcile concurrent results before serial tools inspect shared state.
 	settled := make([]fantasy.ToolResultContent, 0, len(executions))
@@ -1372,13 +1399,16 @@ func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallCo
 		if recorder != nil {
 			recorder.RecordStart(i, startedAt)
 		}
-		runCall(i, tc)
+		runCall(i, tc, startedAt)
+		if executions[i].fatalErr != nil {
+			return nil, executions[i].fatalErr
+		}
 		if _, isErr := executions[i].content.Result.(fantasy.ToolResultOutputContentError); halts && isErr {
 			failed[name] = true
 		}
 	}
 
-	return executions
+	return executions, nil
 }
 
 // applyExclusiveToolPolicy checks whether toolCalls violate the
@@ -1467,6 +1497,35 @@ func exclusiveToolSkippedErrorMessage(toolName string) string {
 	return "this tool was skipped because " + toolName + " must run alone in its batch. Retry your tool calls without " + toolName + ", or call " + toolName + " separately first."
 }
 
+type runOneOutcome struct {
+	content     fantasy.ToolResultContent
+	startedAt   time.Time
+	completedAt time.Time
+	fatalErr    error
+}
+
+func (b *toolBatch) toolResultFromRecord(tc fantasy.ToolCallContent, rec chatprompt.ToolCallRecord, decodeErr error) fantasy.ToolResultContent {
+	if decodeErr != nil {
+		b.opts.Logger.Warn(context.Background(), "failed to decode persisted tool call record",
+			slog.F("tool_name", tc.ToolName),
+			slog.F("tool_call_id", tc.ToolCallID),
+			slog.Error(decodeErr),
+		)
+		return fantasy.ToolResultContent{
+			ToolCallID: tc.ToolCallID,
+			ToolName:   tc.ToolName,
+			Result: fantasy.ToolResultOutputContentError{
+				Error: xerrors.New(chatprompt.ToolCallDecodeErrorMessage),
+			},
+		}
+	}
+	var providerMeta fantasy.ProviderMetadata
+	if len(rec.ProviderMetadata) > 0 {
+		providerMeta = chatprompt.UnmarshalProviderMetadata(b.opts.Logger, rec.ProviderMetadata)
+	}
+	return chatprompt.ToolResultContentFromResponse(tc.ToolCallID, tc.ToolName, rec.Response, providerMeta)
+}
+
 // runOne returns an error only when tool.Run fails, so stage tracing
 // can tell those failures from other model-facing error results.
 func (b *toolBatch) runOne(
@@ -1474,13 +1533,26 @@ func (b *toolBatch) runOne(
 	tc fantasy.ToolCallContent,
 	startRun func(context.Context) context.Context,
 ) (fantasy.ToolResultContent, error) {
+	outcome, err := b.runOneWithJournal(ctx, tc, time.Time{}, startRun)
+	return outcome.content, err
+}
+
+func (b *toolBatch) runOneWithJournal(
+	taskCtx context.Context,
+	tc fantasy.ToolCallContent,
+	startedAt time.Time,
+	startRun func(context.Context) context.Context,
+) (runOneOutcome, error) {
 	result := fantasy.ToolResultContent{
 		ToolCallID:       tc.ToolCallID,
 		ToolName:         tc.ToolName,
 		ProviderExecuted: false,
 	}
+	var outcome runOneOutcome
 	defer func() {
-		recordToolResultMetrics(b.opts.Metrics, b.provider, b.model, result)
+		if outcome.fatalErr == nil {
+			recordToolResultMetrics(b.opts.Metrics, b.provider, b.model, outcome.content)
+		}
 	}()
 
 	_, isProviderRunner := b.providerRunners[tc.ToolName]
@@ -1488,7 +1560,8 @@ func (b *toolBatch) runOne(
 		result.Result = fantasy.ToolResultOutputContentError{
 			Error: xerrors.New("Tool not active in this turn: " + tc.ToolName),
 		}
-		return result, nil
+		outcome.content = result
+		return outcome, nil
 	}
 
 	tool, exists := b.tools[tc.ToolName]
@@ -1496,44 +1569,137 @@ func (b *toolBatch) runOne(
 		result.Result = fantasy.ToolResultOutputContentError{
 			Error: xerrors.New("Tool not found: " + tc.ToolName),
 		}
-		return result, nil
+		outcome.content = result
+		return outcome, nil
 	}
 
-	b.opts.Logger.Debug(ctx, "tool execution",
+	journalActive := false
+	runCtx := taskCtx
+	if b.opts.Journal != nil && tc.ToolName != chattool.FindToolsName {
+		beginRes, beginErr := b.opts.Journal.Begin(taskCtx, tc, tool, startedAt)
+		if beginErr != nil {
+			outcome.fatalErr = beginErr
+			return outcome, beginErr
+		}
+		switch beginRes.Action {
+		case JournalActionFenceLost:
+			fenceErr := beginRes.FenceError
+			if fenceErr == nil {
+				fenceErr = xerrors.New("tool call journal fence lost")
+			}
+			outcome.fatalErr = fenceErr
+			return outcome, fenceErr
+		case JournalActionReplay:
+			outcome.content = b.toolResultFromRecord(tc, beginRes.Record, beginRes.DecodeError)
+			outcome.startedAt = beginRes.StartedAt
+			outcome.completedAt = beginRes.CompletedAt
+			return outcome, nil
+		case JournalActionRun:
+			journalActive = true
+			if !beginRes.StartedAt.IsZero() {
+				outcome.startedAt = beginRes.StartedAt
+			}
+			if beginRes.CallContext != nil {
+				runCtx = beginRes.CallContext
+			}
+			if !beginRes.LocalDeadline.IsZero() {
+				clock := b.opts.Clock
+				if clock == nil {
+					clock = quartz.NewReal()
+				}
+				var budgetCancel context.CancelCauseFunc
+				runCtx, budgetCancel = context.WithCancelCause(runCtx)
+				defer budgetCancel(nil)
+				if remaining := beginRes.LocalDeadline.Sub(clock.Now()); remaining <= 0 {
+					budgetCancel(ErrToolBudgetExceeded)
+				} else {
+					timer := clock.AfterFunc(remaining, func() {
+						budgetCancel(ErrToolBudgetExceeded)
+					}, "chatloop", "tool-budget")
+					defer timer.Stop()
+				}
+			}
+		case JournalActionSkip:
+		}
+	}
+
+	b.opts.Logger.Debug(runCtx, "tool execution",
 		slog.F("tool_name", tc.ToolName),
 		slog.F("tool_call_id", tc.ToolCallID),
 		slog.F("builtin", b.opts.BuiltinToolNames[tc.ToolName]),
 		slog.F("is_provider_runner", isProviderRunner),
 	)
 	if startRun != nil {
-		ctx = startRun(ctx)
+		runCtx = startRun(runCtx)
 	}
-	resp, err := tool.Run(ctx, fantasy.ToolCall{
+	resp, err := tool.Run(runCtx, fantasy.ToolCall{
 		ID:    tc.ToolCallID,
 		Name:  tc.ToolName,
 		Input: tc.Input,
 	})
+
+	// Branch 1: Outer task context canceled (Stop, Edit, 15m task timer, shutdown).
+	// Leave journal row in 'dispatched' so original deadline_at is preserved on retry.
+	if journalActive && taskCtx.Err() != nil {
+		if err != nil {
+			result.Result = fantasy.ToolResultOutputContentError{Error: err}
+			result.ClientMetadata = resp.Metadata
+		}
+		outcome.content = result
+		return outcome, err
+	}
+
+	// Branch 2: Per-call budget expired while outer taskCtx is still alive.
+	if journalActive && errors.Is(context.Cause(runCtx), ErrToolBudgetExceeded) {
+		completedAt := clockNow(b.opts.Clock)
+		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
+			Call:          tc,
+			CompletedAt:   completedAt,
+			BudgetExpired: true,
+		})
+		if completeErr != nil {
+			outcome.fatalErr = completeErr
+			return outcome, completeErr
+		}
+		if completeRes.FenceLost {
+			fenceErr := completeRes.FenceError
+			if fenceErr == nil {
+				fenceErr = xerrors.New("tool call journal fence lost")
+			}
+			outcome.fatalErr = fenceErr
+			return outcome, fenceErr
+		}
+		outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
+		if !completeRes.CompletedAt.IsZero() {
+			outcome.completedAt = completeRes.CompletedAt
+		} else {
+			outcome.completedAt = completedAt
+		}
+		return outcome, nil
+	}
+
+	// Branch 3: Direct Go error while contexts are alive (e.g. spawn_agent *dispatch.Error).
+	// Do NOT journal so typed error dispatch handling stays intact.
 	if err != nil {
 		result.Result = fantasy.ToolResultOutputContentError{
 			Error: err,
 		}
 		result.ClientMetadata = resp.Metadata
-		b.opts.Logger.Error(ctx, "tool execution failed",
+		b.opts.Logger.Error(runCtx, "tool execution failed",
 			slog.F("tool_name", tc.ToolName),
 			slog.F("tool_call_id", tc.ToolCallID),
 			slog.Error(err),
 		)
-		return result, err
+		outcome.content = result
+		return outcome, err
 	}
 
-	result.ClientMetadata = resp.Metadata
-
-	// Bound text so one tool result cannot overflow the model's context window.
-	// Media limits are applied separately by normalizeToolMedia.
+	// Branch 4: Clean completion. Normalize once before journaling and returning.
+	normalizedResp := resp
 	content := resp.Content
 	if truncated, didTruncate := TruncateToolResultText(content, b.maxResultBytes); didTruncate {
 		b.opts.Metrics.RecordToolResultTruncated(b.provider, b.model, tc.ToolName)
-		b.opts.Logger.Warn(ctx, "tool result truncated to fit model context",
+		b.opts.Logger.Warn(runCtx, "tool result truncated to fit model context",
 			slog.F("tool_name", tc.ToolName),
 			slog.F("tool_call_id", tc.ToolCallID),
 			slog.F("original_bytes", len(content)),
@@ -1541,56 +1707,98 @@ func (b *toolBatch) runOne(
 		)
 		content = truncated
 	}
+	normalizedResp.Content = content
+	result.ClientMetadata = normalizedResp.Metadata
 
 	switch {
-	case resp.IsError:
+	case normalizedResp.IsError:
 		result.Result = fantasy.ToolResultOutputContentError{
 			Error: xerrors.New(content),
 		}
-		b.opts.Logger.Info(ctx, "tool returned error result",
+		b.opts.Logger.Info(runCtx, "tool returned error result",
 			slog.F("tool_name", tc.ToolName),
 			slog.F("tool_call_id", tc.ToolCallID),
 			slog.F("tool_error", content),
 		)
-	case resp.Type == "image" || resp.Type == "media":
+	case normalizedResp.Type == "image" || normalizedResp.Type == "media":
 		text := strings.ToValidUTF8(content, "\uFFFD")
-		if note, rejected := normalizeToolMedia(&resp); rejected {
-			b.opts.Logger.Warn(ctx, "tool result media rejected, keeping text only",
+		if note, rejected := normalizeToolMedia(&normalizedResp); rejected {
+			b.opts.Logger.Warn(runCtx, "tool result media rejected, keeping text only",
 				slog.F("tool_name", tc.ToolName),
 				slog.F("tool_call_id", tc.ToolCallID),
-				slog.F("media_type", resp.MediaType),
-				slog.F("media_bytes", len(resp.Data)),
+				slog.F("media_type", normalizedResp.MediaType),
+				slog.F("media_bytes", len(normalizedResp.Data)),
 			)
 			if text != "" {
 				text += "\n"
 			}
-			result.Result = fantasy.ToolResultOutputContentText{Text: text + note}
+			normalizedResp.Type = "text"
+			normalizedResp.Data = nil
+			normalizedResp.MediaType = ""
+			normalizedResp.Filename = ""
+			normalizedResp.Content = text + note
+			result.Result = fantasy.ToolResultOutputContentText{Text: normalizedResp.Content}
 			break
 		}
+		normalizedResp.Content = text
 		result.Result = fantasy.ToolResultOutputContentMedia{
-			Data:      base64.StdEncoding.EncodeToString(resp.Data),
-			MediaType: resp.MediaType,
+			Data:      base64.StdEncoding.EncodeToString(normalizedResp.Data),
+			MediaType: normalizedResp.MediaType,
 			Text:      text,
-			Filename:  resp.Filename,
+			Filename:  normalizedResp.Filename,
 		}
 	default:
+		normalizedResp.Content = strings.ToValidUTF8(content, "\uFFFD")
 		result.Result = fantasy.ToolResultOutputContentText{
-			Text: strings.ToValidUTF8(content, "\uFFFD"),
+			Text: normalizedResp.Content,
 		}
 	}
 
-	if _, isError := result.Result.(fantasy.ToolResultOutputContentError); isError {
-		return result, nil
-	}
-	if len(result.ProviderMetadata) == 0 {
-		if callback := b.resultMetadata[tc.ToolName]; callback != nil {
-			metadata := callback(resp)
-			if len(metadata) > 0 {
-				result.ProviderMetadata = metadata
+	if _, isError := result.Result.(fantasy.ToolResultOutputContentError); !isError {
+		if len(result.ProviderMetadata) == 0 {
+			if callback := b.resultMetadata[tc.ToolName]; callback != nil {
+				metadata := callback(normalizedResp)
+				if len(metadata) > 0 {
+					result.ProviderMetadata = metadata
+				}
 			}
 		}
 	}
-	return result, nil
+
+	if journalActive {
+		completedAt := clockNow(b.opts.Clock)
+		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
+			Call:             tc,
+			Response:         normalizedResp,
+			ProviderMetadata: chatprompt.MarshalProviderMetadata(result.ProviderMetadata),
+			CompletedAt:      completedAt,
+		})
+		if completeErr != nil {
+			outcome.fatalErr = completeErr
+			return outcome, completeErr
+		}
+		if completeRes.FenceLost {
+			fenceErr := completeRes.FenceError
+			if fenceErr == nil {
+				fenceErr = xerrors.New("tool call journal fence lost")
+			}
+			outcome.fatalErr = fenceErr
+			return outcome, fenceErr
+		}
+		if completeRes.Replay {
+			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
+			if !completeRes.CompletedAt.IsZero() {
+				outcome.completedAt = completeRes.CompletedAt
+			} else {
+				outcome.completedAt = completedAt
+			}
+			return outcome, nil
+		}
+		outcome.completedAt = completedAt
+	}
+
+	outcome.content = result
+	return outcome, nil
 }
 
 // normalizeToolMedia bounds persisted payloads and corrects image MIME types

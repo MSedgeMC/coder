@@ -334,7 +334,7 @@ func (s *taskStarter) StartInterrupt(ctx context.Context, input chatWorkerTaskSt
 		messages := partialMessages
 		// Reuse the captured interrupt instant so database delay does not
 		// inflate billing.
-		committedCancels, err := committedPendingLocalToolCancellationMessages(ctx, store, chat, interruptedAt, toolCompletions, canceled)
+		committedCancels, err := committedPendingLocalToolCancellationMessages(ctx, store, s.opts.Logger, chat, interruptedAt, toolCompletions, canceled)
 		if err != nil {
 			return xerrors.Errorf("committed pending local tool cancellation messages: %w", err)
 		}
@@ -734,14 +734,35 @@ func (s *taskStarter) cancelableToolCalls(ctx context.Context, store database.St
 	if err != nil {
 		return nil, nil, xerrors.Errorf("load messages to cancel tool calls on agent: %w", err)
 	}
-	calls, ids := s.cancelableToolCallsFromHistory(ctx, chat, messages)
+	calls, ids, messageID := s.cancelableToolCallsFromHistory(ctx, chat, messages)
+	if len(calls) == 0 || messageID <= 0 {
+		return calls, ids, nil
+	}
+	journalRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
+		ChatID:    chat.ID,
+		MessageID: messageID,
+	})
+	if err != nil {
+		return nil, nil, xerrors.Errorf("load tool call journal for interrupt cancel: %w", err)
+	}
+	finished := make(map[uuid.UUID]bool, len(journalRows))
+	for _, row := range journalRows {
+		if row.Status == database.ChatToolCallStatusCompleted || row.Status == database.ChatToolCallStatusExpired {
+			finished[row.ID] = true
+		}
+	}
+	if len(finished) > 0 {
+		calls = slices.DeleteFunc(calls, func(call fantasy.ToolCallContent) bool {
+			return finished[ids[call.ToolCallID]]
+		})
+	}
 	return calls, ids, nil
 }
 
 // cancelableToolCallsFromHistory returns the unresolved tool calls of the
 // last assistant message in messages that can be canceled on the chat's
 // agent, and their tool call IDs. Unparsable history yields no calls.
-func (s *taskStarter) cancelableToolCallsFromHistory(ctx context.Context, chat database.Chat, messages []database.ChatMessage) ([]fantasy.ToolCallContent, map[string]uuid.UUID) {
+func (s *taskStarter) cancelableToolCallsFromHistory(ctx context.Context, chat database.Chat, messages []database.ChatMessage) ([]fantasy.ToolCallContent, map[string]uuid.UUID, int64) {
 	// Every turn that offers dynamic tools also offers the cancelable
 	// built-ins, and a built-in takes precedence over a dynamic tool with
 	// the same name. So a call to a cancelable tool ran as the built-in even
@@ -749,7 +770,7 @@ func (s *taskStarter) cancelableToolCallsFromHistory(ctx context.Context, chat d
 	calls, _, messageID, err := unresolvedToolCallsFromHistory(messages, nil)
 	if err != nil {
 		s.opts.Logger.Warn(ctx, "find tool calls to cancel on agent", slog.F("chat_id", chat.ID), slog.Error(err))
-		return nil, nil
+		return nil, nil, 0
 	}
 	// Keep only cancelable calls with an ID, so the agent is not dialed
 	// without them.
@@ -758,7 +779,7 @@ func (s *taskStarter) cancelableToolCallsFromHistory(ctx context.Context, chat d
 		_, ok := ids[call.ToolCallID]
 		return !ok || !chattool.CanCancelToolCall(call.ToolName)
 	})
-	return calls, ids
+	return calls, ids, messageID
 }
 
 // cancelUnresolvedToolCalls sends the chat's agent a cancel request for each
@@ -815,6 +836,7 @@ func (s *taskStarter) cancelUnresolvedToolCalls(ctx context.Context, chat databa
 func committedPendingLocalToolCancellationMessages(
 	ctx context.Context,
 	store database.Store,
+	logger slog.Logger,
 	chat database.Chat,
 	interruptedAt time.Time,
 	toolCompletions map[int]messagepartbuffer.ToolCompletion,
@@ -827,16 +849,68 @@ func committedPendingLocalToolCancellationMessages(
 	if err != nil {
 		return nil, xerrors.Errorf("load committed messages for interruption: %w", err)
 	}
-	localCalls, _, _, err := unresolvedToolCallsFromHistory(messages, dynamicToolNamesFromChat(chat))
+	localCalls, _, messageID, err := unresolvedToolCallsFromHistory(messages, dynamicToolNamesFromChat(chat))
 	if err != nil {
 		return nil, err
 	}
 	if len(localCalls) == 0 {
 		return nil, nil
 	}
-	var intervals []chatloop.BilledInterval
-	result := make([]chatstate.Message, 0, len(localCalls))
+
+	toolCallIDs := chattool.ToolCallIDs(chat.ID, messageID, localCalls)
+	journalByID := make(map[uuid.UUID]database.ChatToolCall)
+	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
+	if messageID > 0 {
+		// Read all rows first so dispatched rows provide durable started_at for billing.
+		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
+			ChatID:    chat.ID,
+			MessageID: messageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("load chat tool calls for interruption: %w", err)
+		}
+		for _, row := range allRows {
+			journalByID[row.ID] = row
+		}
+		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
+			ChatID:    chat.ID,
+			MessageID: messageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("claim completed chat tool calls for interruption: %w", err)
+		}
+		for _, row := range claimedRows {
+			claimedByID[row.ID] = row
+		}
+	}
+
+	var (
+		projectedInputs = make([]chatprompt.ProjectedToolResultInput, 0, len(localCalls))
+		intervals       []chatloop.BilledInterval
+		tombstoneIDs    []uuid.UUID
+		tombstoneNames  []string
+	)
 	for i, call := range localCalls {
+		callID, hasID := toolCallIDs[call.ToolCallID]
+		if claimed, ok := claimedByID[callID]; hasID && ok {
+			completedAt := interruptedAt
+			if claimed.CompletedAt.Valid && !claimed.CompletedAt.Time.IsZero() {
+				completedAt = claimed.CompletedAt.Time
+			}
+			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
+				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
+			))
+			if !unbilledSubagentToolNames[call.ToolName] && !claimed.StartedAt.IsZero() {
+				intervals = append(intervals, chatloop.BilledInterval{Start: claimed.StartedAt, End: completedAt})
+			}
+			continue
+		}
+
+		if hasID {
+			tombstoneIDs = append(tombstoneIDs, callID)
+			tombstoneNames = append(tombstoneNames, call.ToolName)
+		}
+
 		resp, ok := canceled[call.ToolCallID]
 		if !ok {
 			resp = fantasy.NewTextErrorResponse(interruptedToolResultErrorMessage)
@@ -844,46 +918,68 @@ func committedPendingLocalToolCancellationMessages(
 		// Cap the result as chatloop caps tool results. The default budget
 		// fits an execute result, whose output the agent already caps.
 		text, _ := chatloop.TruncateToolResultText(resp.Content, chatloop.ToolResultByteBudget(0))
-		var output fantasy.ToolResultOutputContent = fantasy.ToolResultOutputContentText{Text: text}
-		if resp.IsError {
-			output = fantasy.ToolResultOutputContentError{Error: xerrors.New(text)}
-		}
-		// PartFromContent wraps text that is not valid JSON, such as a
-		// truncated JSON result.
-		part := chatprompt.PartFromContent(fantasy.ToolResultContent{ToolCallID: call.ToolCallID, ToolName: call.ToolName, Result: output})
-		if !interruptedAt.IsZero() {
-			part.CreatedAt = &interruptedAt
-		}
-		content, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{part})
-		if err != nil {
-			return nil, xerrors.Errorf("marshal interrupted tool result part: %w", err)
-		}
-		result = append(result, chatstate.Message{
-			Role:           database.ChatMessageRoleTool,
-			Content:        content,
-			Visibility:     database.ChatMessageVisibilityBoth,
-			ModelConfigID:  uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: chat.LastModelConfigID != uuid.Nil},
-			ContentVersion: chatprompt.CurrentContentVersion,
+		resp.Content = text
+		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
+			Content:   chatprompt.ToolResultContentFromResponse(call.ToolCallID, call.ToolName, resp, nil),
+			CreatedAt: interruptedAt,
 		})
+
 		if unbilledSubagentToolNames[call.ToolName] {
 			continue
 		}
-		// Bill only started calls. Completed calls end at completion and
-		// running calls end at the interrupt.
-		occurrence, ok := toolCompletions[i]
-		if !ok {
-			continue
+		// Bill only started calls. Prefer durable journal timestamps, falling
+		// back to in-memory episode timings.
+		var start, end time.Time
+		if row, ok := journalByID[callID]; hasID && ok && !row.StartedAt.IsZero() {
+			start = row.StartedAt
+			if row.CompletedAt.Valid && !row.CompletedAt.Time.IsZero() {
+				end = row.CompletedAt.Time
+			}
+		} else if occurrence, ok := toolCompletions[i]; ok {
+			start = occurrence.StartedAt
+			end = occurrence.CompletedAt
 		}
-		start := occurrence.StartedAt
 		if start.IsZero() {
 			continue
 		}
-		end := occurrence.CompletedAt
 		if end.IsZero() {
 			end = interruptedAt
 		}
 		intervals = append(intervals, chatloop.BilledInterval{Start: start, End: end})
 	}
+
+	if messageID > 0 && len(tombstoneIDs) > 0 {
+		canceledAt := interruptedAt
+		if canceledAt.IsZero() {
+			canceledAt = time.Now().UTC()
+		}
+		if err := store.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
+			IDs:        tombstoneIDs,
+			ChatID:     chat.ID,
+			MessageID:  messageID,
+			ToolNames:  tombstoneNames,
+			CanceledAt: canceledAt,
+		}); err != nil {
+			return nil, xerrors.Errorf("upsert canceled chat tool call tombstones: %w", err)
+		}
+	}
+
+	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, true)
+	if err != nil {
+		return nil, err
+	}
+	modelConfigID := uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: chat.LastModelConfigID != uuid.Nil}
+	result := make([]chatstate.Message, 0, len(projected)+1)
+	for _, pm := range projected {
+		result = append(result, chatstate.Message{
+			Role:           pm.Role,
+			Content:        pm.Content,
+			Visibility:     pm.Visibility,
+			ModelConfigID:  modelConfigID,
+			ContentVersion: chatprompt.CurrentContentVersion,
+		})
+	}
+
 	// Bill the interval union once on a dedicated usage record so
 	// cancellation rows stay free of batch-level runtime.
 	stamp, ok, err := batchUsageMessage(
