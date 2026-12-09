@@ -52,7 +52,8 @@ const (
 	// payloads, so they use the same conservative batch size.
 	chatDebugRunsBatchSize = 1000
 	// Terminal chat_tool_calls rows are kept briefly as tombstones against
-	// late completions and for debugging, then purged in bounded batches.
+	// late completions and for debugging, then purged in bounded batches
+	// (up to 100k rows per tick).
 	chatToolCallTerminalRetention = 24 * time.Hour
 	chatToolCallsBatchSize        = 5000
 	chatToolCallsMaxBatches       = 20

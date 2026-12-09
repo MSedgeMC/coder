@@ -33,7 +33,7 @@ const (
 	recoveryClassWait         = "wait"
 	recoveryClassAgentDeduped = "agent_deduped"
 	recoveryClassReplayable   = "replayable"
-	recoveryClassAtMostOnce   = "at_most_once"
+	recoveryClassAtMostOnce   = chatprompt.ToolCallRecoveryClassAtMostOnce
 
 	// Per-call durability budgets and headroom.
 	defaultToolBudget  = 15 * time.Minute
@@ -778,8 +778,8 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 	}
 
 	// For write_file and edit_files, attempt an agent cancel and keep the
-	// real response (either the real write/edit result or the "canceled
-	// before it ran" confirmation) when the agent responds.
+	// agent's response (either the real write/edit result or confirmation
+	// that it was canceled before running) when it responds.
 	if chattool.CanCancelToolCall(tc.ToolName) {
 		if resp, ok := j.bestEffortCancelOnAgent(ctx, callID, tc.ToolName); ok {
 			return resp

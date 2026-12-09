@@ -1691,12 +1691,11 @@ func (b *toolBatch) runOneWithJournal(
 		Input: tc.Input,
 	})
 
-	// Outer task or batch context canceled: normally leave the journal row in
+	// Outer task or batch context canceled: leave the journal row in
 	// 'dispatched' so its original deadline_at is preserved on retry and
-	// canceled/degraded responses from tools that swallow ctx.Err() are never
-	// cached as completions. For at_most_once tools (PersistIfCanceled), a
-	// non-error return proves the side effect completed before cancellation,
-	// so persist the receipt on a detached context before aborting the batch.
+	// degraded responses from tools that swallow ctx.Err() are not cached.
+	// When PersistIfCanceled is set, persist a non-error return on a detached
+	// context before aborting the batch.
 	if journalActive && taskCtx.Err() != nil {
 		if persistIfCanceled && err == nil && !resp.IsError {
 			normalizedResp := b.normalizeToolResponse(runCtx, tc, resp, &result)
@@ -1723,9 +1722,8 @@ func (b *toolBatch) runOneWithJournal(
 	}
 
 	// Per-call budget expired while the outer task context is still alive.
-	// If an at_most_once tool already produced a non-error response as the
-	// timer raced its return, fall through to persist the real success rather
-	// than discarding it for a synthetic expiry.
+	// When PersistIfCanceled is set and tool.Run returned a non-error response
+	// as the timer fired, fall through to persist that response.
 	if journalActive && errors.Is(context.Cause(runCtx), ErrToolBudgetExceeded) &&
 		(!persistIfCanceled || err != nil || resp.IsError) {
 		completedAt := clockNow(b.opts.Clock)

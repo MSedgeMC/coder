@@ -25,27 +25,26 @@ type ClosePendingToolCallsInput struct {
 	Chat      database.Chat
 	MessageID int64
 	Calls     []fantasy.ToolCallContent
-	// Reason is the fallback error text for unresolved calls that have no
-	// completed journal receipt, no agent-cancel response, and are not an
-	// already-dispatched at_most_once call.
+	// Reason is the fallback error text for unresolved calls without a
+	// completed journal receipt, an AgentCanceled response, or a dispatched
+	// at_most_once row.
 	Reason string
 	// ClosedAt is the timestamp stamped on canceled tombstones, fallback
 	// result CreatedAt fields, and open-call billing windows. Defaults to
 	// time.Now().UTC() when zero.
 	ClosedAt time.Time
 	// AgentCanceled optionally maps provider tool-call ID to an authoritative
-	// cancel response returned by the workspace agent (used on owned Stop).
+	// cancel response returned by the workspace agent.
 	AgentCanceled map[string]fantasy.ToolResponse
 	// FallbackIntervals optionally provides in-memory execution timings by
-	// call index when a call has no journal row (used on owned Stop).
+	// call index when a call has no journal row.
 	FallbackIntervals map[int]chatprompt.BilledInterval
-	// TruncateText optionally caps fallback/agent-canceled text content to the
-	// model context byte budget (used on owned Stop).
+	// TruncateText optionally caps fallback and agent-canceled text content to
+	// the model context byte budget.
 	TruncateText func(string) string
-	// BillDispatched controls whether open 'dispatched' journal rows (and
-	// FallbackIntervals) are billed up to ClosedAt. True on owned Stop where a
-	// live runner was executing up to ClosedAt; false on unowned paths where no
-	// live runner is running so dead-runner time is never billed.
+	// BillDispatched controls whether open 'dispatched' journal rows and
+	// FallbackIntervals are billed up to ClosedAt. When false, only completed
+	// journal receipts are billed.
 	BillDispatched bool
 }
 

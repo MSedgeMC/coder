@@ -45,11 +45,10 @@ type JournalBeginResult struct {
 	StartedAt time.Time
 	// CompletedAt is the call's durable completion timestamp on replay.
 	CompletedAt time.Time
-	// PersistIfCanceled reports whether a completed non-error tool response
-	// should still be persisted via Complete when the outer batch/task context
-	// is canceled right as tool.Run returns. Set for at_most_once tools, which
-	// always return IsError or a Go error when they observe cancellation, so a
-	// non-error return proves the side effect completed.
+	// PersistIfCanceled reports whether a non-error tool response should still
+	// be persisted via Complete when the outer context is canceled as tool.Run
+	// returns. Used for tools whose non-error return proves the side effect
+	// completed.
 	PersistIfCanceled bool
 	// Record holds the persisted outcome when Action == JournalActionReplay.
 	Record chatprompt.ToolCallRecord
