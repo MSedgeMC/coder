@@ -175,7 +175,7 @@ func TestAlreadyCanceledWaiterAfterUploadAbortNeverStartsFresh(t *testing.T) {
 		waiterDone <- struct{}{}
 	}()
 
-	// Ensure the waiter has attached to e before canceling it and aborting caller #1.
+	// Ensure the waiter has attached to e before canceling it and aborting the first request.
 	testutil.RequireReceive(ctx, t, waiterReady)
 	cancelWaiter()
 	release()
@@ -237,7 +237,7 @@ func TestMidBodyUploadDropAndWaiterRetryDeterministic(t *testing.T) {
 	}()
 	testutil.RequireReceive(ctx, t, startedFirst)
 
-	// Start two concurrent waiters and confirm both enter the wait path before aborting #1.
+	// Start two concurrent waiters and confirm both enter the wait path before aborting the first request.
 	waiterDone := make(chan *httptest.ResponseRecorder, 2)
 	for range 2 {
 		go func() {

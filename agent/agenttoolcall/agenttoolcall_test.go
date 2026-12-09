@@ -659,7 +659,7 @@ func TestAgentShutdownCancelsDetachedHandler(t *testing.T) {
 	}()
 
 	testutil.RequireReceive(ctx, t, started)
-	// Caller disconnect does NOT stop the detached handler; agent shutdown does.
+	// Caller disconnect does not stop the detached handler; agent shutdown does.
 	cancelCaller()
 	stopAgent()
 
@@ -695,7 +695,7 @@ func TestOversizedSavedResponseReturnsFullFirstBodyAndDoesNotRerun(t *testing.T)
 	require.Equal(t, largePayload, message(t, rw1.Body.Bytes()))
 	require.EqualValues(t, 1, runs.Load())
 
-	// Retry does NOT re-execute the handler and receives the compact 409 receipt.
+	// Retry does not re-execute the handler and receives the compact 409 receipt.
 	req2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v0/mcp/call-tool", strings.NewReader(`{}`))
 	req2.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 	req2.Header.Set(workspacesdk.CoderToolCallIDHeader, id.String())

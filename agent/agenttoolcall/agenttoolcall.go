@@ -25,12 +25,12 @@ import (
 // their entries.
 const forgetAfter = time.Hour
 
-// maxSavedBodyBytes caps the response body retained per completed entry so
-// large MCP tool results cannot grow agent memory without bound.
+// maxSavedBodyBytes caps the response body retained per completed entry to
+// prevent large tool responses from growing agent memory without bound.
 const maxSavedBodyBytes = 4 << 20
 
-// maxTotalSavedBodyBytes caps the aggregate retained response bytes across all
-// completed entries in the table.
+// maxTotalSavedBodyBytes caps aggregate retained response bytes across all
+// completed entries in the table (up to 8 max-sized entries).
 const maxTotalSavedBodyBytes = 32 << 20
 
 type key struct {
@@ -133,9 +133,9 @@ func (t *Table) shouldDetach(r *http.Request) bool {
 
 // responseRecorder captures a handler's response while distinguishing handlers
 // that return without writing a header from handlers that write 200 OK.
-// It intentionally does not implement Unwrap or http.Flusher: write-deadline
-// middlewares run before Table.Middleware on the real http.ResponseWriter, and
-// streaming endpoints do not carry Coder-Tool-Call-Id.
+// It does not implement Unwrap or http.Flusher: write-deadline middlewares run
+// before Table.Middleware on the real ResponseWriter, and streaming endpoints
+// do not carry Coder-Tool-Call-Id.
 type responseRecorder struct {
 	header      http.Header
 	body        bytes.Buffer
@@ -315,9 +315,8 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 
 	t.mu.Lock()
 	if e.canceled {
-		// Short-circuit before invoking next: handlers such as write-file,
-		// edit-files, and processes/start do not check ctx.Err() before
-		// applying side effects.
+		// Short-circuit before calling next, since handlers may apply side
+		// effects without checking ctx.Err() first.
 		e.running = false
 		e.expiresAt = t.clock.Now().Add(forgetAfter)
 		e.resp = workspacesdk.CancelToolCallResponse{}

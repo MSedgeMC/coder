@@ -33,8 +33,8 @@ const (
 // shouldDetachToolCall reports whether r should run with a context detached
 // from the first caller's request cancellation. Only short/atomic and
 // cancel-wired POST routes are opted in; long-blocking routes such as desktop
-// actions and workspace MCP calls keep the caller's request context so
-// cancellation stops them immediately.
+// actions and MCP calls keep the caller's request context so cancellation stops
+// them directly.
 func shouldDetachToolCall(r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		return false
