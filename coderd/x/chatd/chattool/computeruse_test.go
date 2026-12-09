@@ -2017,11 +2017,13 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		var canceledID uuid.UUID
 		var cancelCtxErr error
 		var cancelHasDL bool
+		var cancelCallsLen int
 		mockConn.EXPECT().CancelToolCall(gomock.Any(), failedDragMoveID).DoAndReturn(
 			func(ctx context.Context, id uuid.UUID) (workspacesdk.CancelToolCallResponse, error) {
 				canceledID = id
 				cancelCtxErr = ctx.Err()
 				_, cancelHasDL = ctx.Deadline()
+				cancelCallsLen = len(calls)
 				return workspacesdk.CancelToolCallResponse{}, nil
 			},
 		)
@@ -2045,6 +2047,7 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		require.NoError(t, calls[3].ctxErr, "cleanup must run on an uncanceled context")
 		require.True(t, calls[3].hasDL, "cleanup context must have a bounded timeout")
 		require.Equal(t, failedDragMoveID, canceledID, "interrupted drag step must be tombstoned on agent")
+		require.Equal(t, 3, cancelCallsLen, "CancelToolCall must run before left_mouse_up")
 		require.NoError(t, cancelCtxErr)
 		require.True(t, cancelHasDL)
 	})
@@ -2075,6 +2078,8 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		reqCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
+		var cancelEventIdx int
+		var cleanupOrder []string
 		mockConn.EXPECT().ExecuteDesktopAction(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, action workspacesdk.DesktopAction) (workspacesdk.DesktopActionResponse, error) {
 				id, hasID := workspacesdk.ToolCallIDFromContext(ctx)
@@ -2096,6 +2101,7 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 				}
 				if action.Action == "key_up" && action.Text != nil {
 					_, hasDL := ctx.Deadline()
+					cleanupOrder = append(cleanupOrder, "key_up:"+*action.Text)
 					releasedKeys = append(releasedKeys, cleanupKey{
 						key:    *action.Text,
 						id:     id,
@@ -2114,6 +2120,8 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		mockConn.EXPECT().CancelToolCall(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, id uuid.UUID) (workspacesdk.CancelToolCallResponse, error) {
 				require.NoError(t, ctx.Err())
+				cancelEventIdx = len(cleanupOrder)
+				cleanupOrder = append(cleanupOrder, "cancel")
 				canceled[id] = true
 				return workspacesdk.CancelToolCallResponse{}, nil
 			},
@@ -2133,12 +2141,14 @@ func TestComputerUseTool_ToolCallIDs_RepeatAndReadOnlyStrip(t *testing.T) {
 		parentID := uuid.New()
 		input := `{"actions":[{"type":"click","button":"left","x":100,"y":200,"keys":["CTRL","SHIFT"]}]}`
 
-		// Attempt 1 fails on left_click and cleans up both modifiers in reverse order.
+		// Attempt 1 fails on left_click, tombstones it first, then releases modifiers in reverse order.
 		resp1, err := tool.Run(workspacesdk.WithToolCallID(reqCtx, parentID), fantasy.ToolCall{
 			ID: "call-mod", Name: "computer", Input: input,
 		})
 		require.NoError(t, err)
 		require.True(t, resp1.IsError)
+		require.Equal(t, 0, cancelEventIdx, "CancelToolCall must run before releasing modifier keys")
+		require.Equal(t, []string{"cancel", "key_up:shift", "key_up:ctrl"}, cleanupOrder)
 		require.Len(t, releasedKeys, 2)
 		require.Equal(t, "shift", releasedKeys[0].key)
 		require.Equal(t, uuid.NewSHA1(parentID, []byte("openai-release-key-2-1")), releasedKeys[0].id)

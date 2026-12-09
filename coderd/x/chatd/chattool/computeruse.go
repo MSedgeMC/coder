@@ -552,6 +552,20 @@ func (t *computerUseTool) cleanupOpenAIFailure(
 ) {
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cleanupCancel()
+	if action.ReleaseMouseOnFailure || len(action.ReleaseKeysOnFailure) > 0 {
+		// Tombstone and wait for any in-flight failed step BEFORE releasing held
+		// mouse/modifier state so the failed step cannot run unmodified after
+		// cleanup, and a retry cannot reuse cached down-events to deliver an
+		// unmodified click or drag.
+		if failedID, ok := workspacesdk.ToolCallIDFromContext(actionCtx); ok {
+			if _, err := conn.CancelToolCall(cleanupCtx, failedID); err != nil {
+				t.logger.Warn(cleanupCtx, "failed to cancel interrupted OpenAI desktop action",
+					slog.F("action", action.Action.Action),
+					slog.Error(err),
+				)
+			}
+		}
+	}
 	if action.ReleaseMouseOnFailure {
 		mouseCtx := withDesktopSubToolCallID(cleanupCtx, fmt.Sprintf("openai-release-mouse-%d", idx))
 		_, err := conn.ExecuteDesktopAction(
@@ -565,20 +579,6 @@ func (t *computerUseTool) cleanupOpenAIFailure(
 		}
 	}
 	t.releaseOpenAIModifierKeys(cleanupCtx, conn, idx, action.ReleaseKeysOnFailure)
-	if action.ReleaseMouseOnFailure || len(action.ReleaseKeysOnFailure) > 0 {
-		// Cleanup released held mouse/modifier state that an earlier cached
-		// action installed. Tombstone the failed step on the agent so a retry
-		// cannot reuse cached down-events and silently perform an unmodified
-		// click or drag.
-		if failedID, ok := workspacesdk.ToolCallIDFromContext(actionCtx); ok {
-			if _, err := conn.CancelToolCall(cleanupCtx, failedID); err != nil {
-				t.logger.Warn(cleanupCtx, "failed to cancel interrupted OpenAI desktop action",
-					slog.F("action", action.Action.Action),
-					slog.Error(err),
-				)
-			}
-		}
-	}
 }
 
 func (t *computerUseTool) releaseOpenAIModifierKeys(
