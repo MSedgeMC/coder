@@ -163,9 +163,11 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 	client := &http.Client{Timeout: testutil.WaitShort}
 	chatID := uuid.New()
 
-	doPost := func(path string, toolCallID uuid.UUID) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, strings.NewReader(`{}`))
-		require.NoError(t, err)
+	doPost := func(reqCtx context.Context, path string, toolCallID uuid.UUID) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+path, strings.NewReader(`{}`))
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
 		if toolCallID != uuid.Nil {
 			req.Header.Set(workspacesdk.CoderToolCallIDHeader, toolCallID.String())
@@ -175,7 +177,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 
 	// Verify the short WriteTimeout actually kills routes without an extension.
 	//nolint:bodyclose // Error expected when server closes conn on write timeout.
-	resp, err := doPost("/api/v0/slow-default", uuid.Nil)
+	resp, err := doPost(ctx, "/api/v0/slow-default", uuid.Nil)
 	if err == nil {
 		_ = resp.Body.Close()
 	}
@@ -209,6 +211,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			subCtx := testutil.Context(t, testutil.WaitShort)
 			id := uuid.New()
 			type result struct {
 				status int
@@ -217,7 +220,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 			}
 			firstCh := make(chan result, 1)
 			go func() {
-				res, err := doPost(tc.path, id)
+				res, err := doPost(subCtx, tc.path, id)
 				if err != nil {
 					firstCh <- result{err: err}
 					return
@@ -229,10 +232,10 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 			}()
 
 			// Wait until the first request is inside the handler, then launch the overlapping retry.
-			testutil.RequireReceive(ctx, t, tc.entered)
+			testutil.RequireReceive(subCtx, t, tc.entered)
 			retryCh := make(chan result, 1)
 			go func() {
-				res, err := doPost(tc.path, id)
+				res, err := doPost(subCtx, tc.path, id)
 				if err != nil {
 					retryCh <- result{err: err}
 					return
@@ -244,11 +247,11 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 			}()
 
 			// Hold both requests past serverWriteTimeout before releasing.
-			waitWallDelay(ctx, handlerDelay)
+			waitWallDelay(subCtx, handlerDelay)
 			tc.release()
 
 			for _, ch := range []chan result{firstCh, retryCh} {
-				got := testutil.RequireReceive(ctx, t, ch)
+				got := testutil.RequireReceive(subCtx, t, ch)
 				require.NoError(t, got.err)
 				require.Equal(t, http.StatusOK, got.status)
 				require.Equal(t, tc.wantMsg, got.msg)
@@ -260,15 +263,16 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 	// /api/v0/tool-calls/{id}/cancel waiting on an in-flight call past serverWriteTimeout succeeds.
 	t.Run("cancel", func(t *testing.T) {
 		t.Parallel()
+		subCtx := testutil.Context(t, testutil.WaitShort)
 		id := uuid.New()
 		go func() {
 			//nolint:bodyclose // Response may fail due to write timeout on write-file; we check cancel.
-			res, err := doPost("/api/v0/write-file", id)
+			res, err := doPost(subCtx, "/api/v0/write-file", id)
 			if err == nil {
 				_ = res.Body.Close()
 			}
 		}()
-		testutil.RequireReceive(ctx, t, writeFileEntered)
+		testutil.RequireReceive(subCtx, t, writeFileEntered)
 
 		type cancelResult struct {
 			status int
@@ -277,7 +281,7 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 		}
 		cancelCh := make(chan cancelResult, 1)
 		go func() {
-			res, err := doPost("/api/v0/tool-calls/"+id.String()+"/cancel", uuid.Nil)
+			res, err := doPost(subCtx, "/api/v0/tool-calls/"+id.String()+"/cancel", uuid.Nil)
 			if err != nil {
 				cancelCh <- cancelResult{err: err}
 				return
@@ -289,10 +293,10 @@ func TestWriteDeadlineMiddleware_RealTCP(t *testing.T) {
 		}()
 
 		// Hold write-file past serverWriteTimeout so cancel must rely on its extended deadline.
-		waitWallDelay(ctx, handlerDelay)
+		waitWallDelay(subCtx, handlerDelay)
 		writeOnce.Do(func() { close(writeFileRelease) })
 
-		got := testutil.RequireReceive(ctx, t, cancelCh)
+		got := testutil.RequireReceive(subCtx, t, cancelCh)
 		require.NoError(t, got.err)
 		require.Equal(t, http.StatusOK, got.status)
 		require.True(t, got.resp.Received)
@@ -313,6 +317,7 @@ func (*stubDesktop) Start(context.Context) (agentdesktop.DisplayConfig, error) {
 func (*stubDesktop) VNCConn(context.Context) (net.Conn, error) {
 	return nil, agentdesktop.ErrDesktopClosed
 }
+
 func (*stubDesktop) Screenshot(context.Context, agentdesktop.ScreenshotOptions) (agentdesktop.ScreenshotResult, error) {
 	return agentdesktop.ScreenshotResult{}, nil
 }
@@ -323,6 +328,7 @@ func (s *stubDesktop) Click(ctx context.Context, _, _ int, _ agentdesktop.MouseB
 	}
 	return nil
 }
+
 func (*stubDesktop) DoubleClick(context.Context, int, int, agentdesktop.MouseButton) error {
 	return nil
 }
