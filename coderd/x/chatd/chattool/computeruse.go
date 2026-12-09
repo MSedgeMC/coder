@@ -535,7 +535,7 @@ func (t *computerUseTool) runOpenAIComputerUse(
 			actionCtx = withDesktopSubToolCallID(ctx, fmt.Sprintf("openai-action-%d", idx))
 		}
 		if _, resp, done := t.executeDesktopAction(actionCtx, conn, action.Action); done {
-			t.cleanupOpenAIFailure(ctx, actionCtx, conn, action, idx, declaredWidth, declaredHeight)
+			t.cleanupOpenAIFailure(ctx, actionCtx, conn, action, declaredWidth, declaredHeight)
 			return resp, nil
 		}
 	}
@@ -547,52 +547,52 @@ func (t *computerUseTool) cleanupOpenAIFailure(
 	actionCtx context.Context,
 	conn workspacesdk.AgentConn,
 	action openaicomputeruse.DesktopAction,
-	idx int,
 	declaredWidth, declaredHeight int,
 ) {
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cleanupCancel()
+	baseCtx := context.WithoutCancel(ctx)
 	if action.ReleaseMouseOnFailure || len(action.ReleaseKeysOnFailure) > 0 {
-		// Tombstone and wait for any in-flight failed step BEFORE releasing held
+		// Tombstone and wait for any in-flight failed step before releasing held
 		// mouse/modifier state so the failed step cannot run unmodified after
 		// cleanup, and a retry cannot reuse cached down-events to deliver an
-		// unmodified click or drag.
+		// unmodified click or drag. Use a dedicated timeout so a slow cancel
+		// cannot starve the release calls below.
 		if failedID, ok := workspacesdk.ToolCallIDFromContext(actionCtx); ok {
-			if _, err := conn.CancelToolCall(cleanupCtx, failedID); err != nil {
-				t.logger.Warn(cleanupCtx, "failed to cancel interrupted OpenAI desktop action",
+			cancelCtx, cancelDone := context.WithTimeout(baseCtx, 5*time.Second)
+			if _, err := conn.CancelToolCall(cancelCtx, failedID); err != nil {
+				t.logger.Warn(cancelCtx, "failed to cancel interrupted OpenAI desktop action",
 					slog.F("action", action.Action.Action),
 					slog.Error(err),
 				)
 			}
+			cancelDone()
 		}
 	}
+	releaseCtx, releaseDone := context.WithTimeout(workspacesdk.WithoutToolCallID(baseCtx), 5*time.Second)
+	defer releaseDone()
 	if action.ReleaseMouseOnFailure {
-		mouseCtx := withDesktopSubToolCallID(cleanupCtx, fmt.Sprintf("openai-release-mouse-%d", idx))
 		_, err := conn.ExecuteDesktopAction(
-			mouseCtx,
+			releaseCtx,
 			t.desktopAction("left_mouse_up", declaredWidth, declaredHeight),
 		)
 		if err != nil {
-			t.logger.Warn(cleanupCtx, "failed to release mouse after OpenAI drag error",
+			t.logger.Warn(releaseCtx, "failed to release mouse after OpenAI drag error",
 				slog.Error(err),
 			)
 		}
 	}
-	t.releaseOpenAIModifierKeys(cleanupCtx, conn, idx, action.ReleaseKeysOnFailure)
+	t.releaseOpenAIModifierKeys(releaseCtx, conn, action.ReleaseKeysOnFailure)
 }
 
 func (t *computerUseTool) releaseOpenAIModifierKeys(
 	ctx context.Context,
 	conn workspacesdk.AgentConn,
-	actionIdx int,
 	keys []string,
 ) {
 	for i := len(keys) - 1; i >= 0; i-- {
 		key := keys[i]
 		action := t.desktopAction("key_up", 0, 0)
 		action.Text = &key
-		keyCtx := withDesktopSubToolCallID(ctx, fmt.Sprintf("openai-release-key-%d-%d", actionIdx, i))
-		if _, err := conn.ExecuteDesktopAction(keyCtx, action); err != nil {
+		if _, err := conn.ExecuteDesktopAction(ctx, action); err != nil {
 			t.logger.Warn(ctx, "failed to release OpenAI modifier key",
 				slog.F("key", key),
 				slog.Error(err),

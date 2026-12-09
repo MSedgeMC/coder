@@ -376,19 +376,18 @@ func (t *Table) run(k key, e *entry, next http.Handler, r *http.Request) (aborte
 		} else {
 			t.completedSeq++
 			e.seq = t.completedSeq
+			firstResp = resp
 			cachedResp := resp
 			if len(resp.Body) > t.maxSavedBodyBytes {
 				// Return the full response to the first caller while retaining
 				// a compact terminal receipt so repeats never re-execute the
 				// call and agent memory stays bounded.
-				firstResp = resp
 				cachedResp = syntheticResponse(runCtx, http.StatusConflict,
 					"Tool call completed, but its response was too large to retain for replay.")
 				e.evicted = true
 			} else if t.savedBodyBytes+len(resp.Body) > t.maxTotalSavedBodyBytes {
 				t.evictOldestBodiesLocked(runCtx, len(resp.Body))
 				if t.savedBodyBytes+len(resp.Body) > t.maxTotalSavedBodyBytes {
-					firstResp = resp
 					cachedResp = syntheticResponse(runCtx, http.StatusConflict,
 						"Tool call completed, but its response was too large to retain for replay.")
 					e.evicted = true
