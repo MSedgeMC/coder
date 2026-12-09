@@ -339,7 +339,13 @@ func (s *taskStarter) StartInterrupt(ctx context.Context, input chatWorkerTaskSt
 			return xerrors.Errorf("committed pending local tool cancellation messages: %w", err)
 		}
 		if len(committedCancels) > 0 {
-			messages = append(append([]chatstate.Message{}, partialMessages...), committedCancels...)
+			// ExecuteLocalTools publishes promoted attachment file parts to
+			// the episode buffer after the batch finishes and before
+			// CommitStep. When resolving pending tool calls here, the
+			// journal owns attachment promotion, so drop file-only buffered
+			// assistant messages to avoid duplicating attachments.
+			filteredPartial := dropFileOnlyAssistantMessages(partialMessages)
+			messages = append(filteredPartial, committedCancels...)
 		}
 		finishResult, err := tx.FinishInterruption(chatstate.FinishInterruptionInput{
 			Snapshot:        snapshot,
@@ -849,7 +855,10 @@ func committedPendingLocalToolCancellationMessages(
 	if err != nil {
 		return nil, xerrors.Errorf("load committed messages for interruption: %w", err)
 	}
-	localCalls, _, messageID, err := unresolvedToolCallsFromHistory(messages, dynamicToolNamesFromChat(chat))
+	// Pass nil for dynamicToolNames so Stop closes all unresolved tool calls
+	// (both local and dynamic) on the last assistant message; otherwise a
+	// promoted file-only assistant row could mask a surviving dynamic call.
+	localCalls, _, messageID, err := unresolvedToolCallsFromHistory(messages, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -861,17 +870,9 @@ func committedPendingLocalToolCancellationMessages(
 	journalByID := make(map[uuid.UUID]database.ChatToolCall)
 	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
 	if messageID > 0 {
-		// Read all rows first so dispatched rows provide durable started_at for billing.
-		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
-			ChatID:    chat.ID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			return nil, xerrors.Errorf("load chat tool calls for interruption: %w", err)
-		}
-		for _, row := range allRows {
-			journalByID[row.ID] = row
-		}
+		// ClaimCompletedChatToolCallsByMessage locks all open rows (dispatched,
+		// completed, expired) FOR UPDATE under the chat lock first, serializing
+		// strictly against any concurrent CompleteChatToolCall.
 		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
 			ChatID:    chat.ID,
 			MessageID: messageID,
@@ -881,6 +882,16 @@ func committedPendingLocalToolCancellationMessages(
 		}
 		for _, row := range claimedRows {
 			claimedByID[row.ID] = row
+		}
+		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
+			ChatID:    chat.ID,
+			MessageID: messageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("load chat tool calls for interruption: %w", err)
+		}
+		for _, row := range allRows {
+			journalByID[row.ID] = row
 		}
 	}
 
@@ -995,4 +1006,42 @@ func committedPendingLocalToolCancellationMessages(
 		result = append(result, stamp)
 	}
 	return result, nil
+}
+
+// dropFileOnlyAssistantMessages removes buffered assistant messages that
+// contain only promoted tool-attachment file parts. When an interrupt resolves
+// pending tool calls from the journal, the journal re-emits promoted
+// attachments in canonical call order so keeping the buffered copies would
+// duplicate them.
+func dropFileOnlyAssistantMessages(messages []chatstate.Message) []chatstate.Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	out := make([]chatstate.Message, 0, len(messages))
+	for _, msg := range messages {
+		if msg.Role == database.ChatMessageRoleAssistant && isFileOnlyMessage(msg) {
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+func isFileOnlyMessage(msg chatstate.Message) bool {
+	if !msg.Content.Valid || len(msg.Content.RawMessage) == 0 {
+		return false
+	}
+	parts, err := chatprompt.ParseContent(database.ChatMessage{
+		Content:        msg.Content,
+		ContentVersion: msg.ContentVersion,
+	})
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	for _, p := range parts {
+		if p.Type != codersdk.ChatMessagePartTypeFile {
+			return false
+		}
+	}
+	return true
 }

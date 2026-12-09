@@ -79,7 +79,12 @@ type JournalCompleteResult struct {
 
 // ToolCallJournal is the persistence seam for durable local tool-call
 // execution.
+//
+// LookupTerminal optionally returns an already-terminal (completed/expired)
+// receipt under the runner's fence before tool activation checks, so a
+// completed call still replays if its MCP server disappears before retry.
 type ToolCallJournal interface {
+	LookupTerminal(ctx context.Context, tc fantasy.ToolCallContent) (JournalBeginResult, bool, error)
 	Begin(ctx context.Context, tc fantasy.ToolCallContent, tool fantasy.AgentTool, startedAt time.Time) (JournalBeginResult, error)
 	Complete(ctx context.Context, input JournalCompleteInput) (JournalCompleteResult, error)
 }

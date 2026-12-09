@@ -248,21 +248,21 @@ func computerWaitDuration(rawInput string) time.Duration {
 	if err := json.Unmarshal([]byte(rawInput), &single); err == nil && single.Duration > 0 {
 		switch single.Action {
 		case "wait", "hold_key":
-			ms := min(single.Duration*1000, computerUseMaxDurationMillis)
-			return time.Duration(ms) * time.Millisecond
+			// Clamp seconds before multiplying to avoid int64 overflow.
+			secs := min(single.Duration, int64(computerUseMaxDurationMillis/1000))
+			return time.Duration(secs) * time.Second
 		}
 	}
-	if parsed, err := openaicomputeruse.ParseInput(rawInput); err == nil {
-		if actions, err := openaicomputeruse.DesktopActions(parsed, 1280, 720); err == nil {
-			var total time.Duration
-			for _, a := range actions {
-				if a.WaitDurationMillis > 0 {
-					ms := min(a.WaitDurationMillis, computerUseMaxDurationMillis)
-					total = safeAddDuration(total, time.Duration(ms)*time.Millisecond)
-				}
+	if parsed, err := openaicomputeruse.ParseInput(rawInput); err == nil && parsed != nil {
+		// Sum wait actions directly without running desktop geometry bounds
+		// checks so larger desktops (e.g. 1440x900+) keep their wait budget.
+		var total time.Duration
+		for _, a := range parsed.Actions {
+			if a.Type == "wait" {
+				total = safeAddDuration(total, time.Second)
 			}
-			return total
 		}
+		return total
 	}
 	return 0
 }
@@ -324,6 +324,65 @@ func newDBToolCallJournal(
 	}
 }
 
+// LookupTerminal checks whether tc already has a terminal journal receipt
+// (completed or expired) without registering a new dispatch. It verifies the
+// runner's chat fence before replaying so a stale runner cannot reuse another
+// runner's receipts, and lets completed receipts replay even if the tool's MCP
+// server is unavailable on retry.
+func (j *dbToolCallJournal) LookupTerminal(
+	ctx context.Context,
+	tc fantasy.ToolCallContent,
+) (chatloop.JournalBeginResult, bool, error) {
+	callID, ok := j.toolCallIDs[tc.ToolCallID]
+	if !ok || callID == uuid.Nil {
+		return chatloop.JournalBeginResult{}, false, nil
+	}
+	existing, err := j.store.GetChatToolCallByID(ctx, callID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return chatloop.JournalBeginResult{}, false, nil
+	}
+	if err != nil {
+		return chatloop.JournalBeginResult{}, false, taskRetryableError{err: xerrors.Errorf("lookup chat tool call: %w", err)}
+	}
+	switch existing.Status {
+	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
+		// Verify chat ownership/status/history fence before replaying.
+		chat, err := j.store.GetChatByID(ctx, j.chat.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return chatloop.JournalBeginResult{
+				Action:     chatloop.JournalActionFenceLost,
+				FenceError: errors.Join(errTaskExpectedExit, xerrors.New("tool call chat missing")),
+			}, true, nil
+		}
+		if err != nil {
+			return chatloop.JournalBeginResult{}, false, taskRetryableError{err: xerrors.Errorf("verify chat fence for replay: %w", err)}
+		}
+		if chat.Status != database.ChatStatusRunning ||
+			chat.Archived ||
+			!chat.RunnerID.Valid || chat.RunnerID.UUID != j.runnerID ||
+			chat.HistoryVersion != j.historyVersion {
+			return chatloop.JournalBeginResult{
+				Action:     chatloop.JournalActionFenceLost,
+				FenceError: errors.Join(errTaskExpectedExit, xerrors.New("tool call replay fence lost")),
+			}, true, nil
+		}
+		if existing.ToolName != tc.ToolName {
+			return chatloop.JournalBeginResult{}, false, xerrors.Errorf(
+				"chat tool call %s name mismatch: persisted %q, requested %q",
+				callID, existing.ToolName, tc.ToolName,
+			)
+		}
+		return j.replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), true, nil
+	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
+		return chatloop.JournalBeginResult{
+			Action:     chatloop.JournalActionFenceLost,
+			FenceError: errors.Join(errTaskExpectedExit, xerrors.Errorf("tool call already %s", existing.Status)),
+		}, true, nil
+	default:
+		return chatloop.JournalBeginResult{}, false, nil
+	}
+}
+
 func (j *dbToolCallJournal) Begin(
 	ctx context.Context,
 	tc fantasy.ToolCallContent,
@@ -349,7 +408,7 @@ func (j *dbToolCallJournal) Begin(
 	}
 
 	budgetMs := max(int64(1), budget.Milliseconds())
-	dispatchedRow, err := j.store.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+	row, err := j.store.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
 		ID:             callID,
 		MessageID:      j.messageID,
 		ToolName:       tc.ToolName,
@@ -360,74 +419,71 @@ func (j *dbToolCallJournal) Begin(
 		RunnerID:       j.runnerID,
 		HistoryVersion: j.historyVersion,
 	})
-	if err == nil {
-		j.recordCallState(tc.ToolCallID, journalCallState{
-			id:            callID,
-			recoveryClass: recoveryClass,
-			budget:        budget,
-			mcpConfigID:   mcpConfigID,
-			startedAt:     dispatchedRow.StartedAt,
-		})
-		remaining := dispatchedRow.DeadlineAt.Sub(dispatchedRow.DbNow)
-		return j.buildRunResult(ctx, dispatchedRow.DispatchedAt, dispatchedRow.DeadlineAt, dispatchedRow.DbNow, dispatchedRow.StartedAt, remaining, hasDeclared), nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return chatloop.JournalBeginResult{}, xerrors.Errorf("dispatch chat tool call: %w", err)
-	}
-
-	// Zero rows returned: either the row already exists (replay/resume) or the
-	// FOR SHARE fence on chats failed (ownership, status, or history_version changed).
-	existing, err := j.store.GetChatToolCallByID(ctx, callID)
 	if errors.Is(err, sql.ErrNoRows) {
+		// DispatchChatToolCall atomically checks the FOR SHARE chat fence and
+		// returns either the inserted row or the existing row. Zero rows
+		// unambiguously means the fence did not hold.
 		return chatloop.JournalBeginResult{
 			Action:     chatloop.JournalActionFenceLost,
 			FenceError: errors.Join(errTaskExpectedExit, xerrors.New("tool call dispatch fence lost")),
 		}, nil
 	}
 	if err != nil {
-		return chatloop.JournalBeginResult{}, xerrors.Errorf("get existing chat tool call: %w", err)
+		return chatloop.JournalBeginResult{}, taskRetryableError{err: xerrors.Errorf("dispatch chat tool call: %w", err)}
 	}
-	if existing.ToolName != tc.ToolName {
+	if row.ToolName != tc.ToolName {
 		return chatloop.JournalBeginResult{}, xerrors.Errorf(
 			"chat tool call %s name mismatch: persisted %q, requested %q",
-			callID, existing.ToolName, tc.ToolName,
+			callID, row.ToolName, tc.ToolName,
 		)
 	}
 
-	persistedBudget := existing.DeadlineAt.Sub(existing.DispatchedAt)
+	if row.Inserted {
+		j.recordCallState(tc.ToolCallID, journalCallState{
+			id:            callID,
+			recoveryClass: recoveryClass,
+			budget:        budget,
+			mcpConfigID:   mcpConfigID,
+			startedAt:     row.StartedAt,
+		})
+		remaining := row.DeadlineAt.Sub(row.DbNow)
+		return j.buildRunResult(ctx, row.DispatchedAt, row.DeadlineAt, row.DbNow, row.StartedAt, remaining, hasDeclared), nil
+	}
+
+	persistedBudget := row.DeadlineAt.Sub(row.DispatchedAt)
 	if persistedBudget <= 0 {
 		persistedBudget = budget
 	}
 	j.recordCallState(tc.ToolCallID, journalCallState{
 		id:            callID,
-		recoveryClass: existing.RecoveryClass,
+		recoveryClass: row.RecoveryClass,
 		budget:        persistedBudget,
 		mcpConfigID:   mcpConfigID,
-		startedAt:     existing.StartedAt,
+		startedAt:     row.StartedAt,
 	})
 
-	switch existing.Status {
+	switch row.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
-		return j.replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), nil
+		return j.replayResultFromRow(row.Result, row.StartedAt, row.CompletedAt), nil
 
 	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
 		return chatloop.JournalBeginResult{
 			Action:     chatloop.JournalActionFenceLost,
-			FenceError: errors.Join(errTaskExpectedExit, xerrors.Errorf("tool call already %s", existing.Status)),
+			FenceError: errors.Join(errTaskExpectedExit, xerrors.Errorf("tool call already %s", row.Status)),
 		}, nil
 
 	case database.ChatToolCallStatusDispatched:
-		remaining := existing.DeadlineAt.Sub(existing.DbNow)
-		if existing.RecoveryClass == recoveryClassAtMostOnce {
-			return j.expireOnResume(ctx, tc, callID, existing.RecoveryClass, existing.StartedAt, persistedBudget, mcpConfigID, true)
+		remaining := row.DeadlineAt.Sub(row.DbNow)
+		if row.RecoveryClass == recoveryClassAtMostOnce {
+			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, true)
 		}
 		if remaining <= 0 {
-			return j.expireOnResume(ctx, tc, callID, existing.RecoveryClass, existing.StartedAt, persistedBudget, mcpConfigID, false)
+			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, false)
 		}
-		return j.buildRunResult(ctx, existing.DispatchedAt, existing.DeadlineAt, existing.DbNow, existing.StartedAt, remaining, hasDeclared), nil
+		return j.buildRunResult(ctx, row.DispatchedAt, row.DeadlineAt, row.DbNow, row.StartedAt, remaining, hasDeclared), nil
 
 	default:
-		return chatloop.JournalBeginResult{}, xerrors.Errorf("unexpected chat tool call status: %s", existing.Status)
+		return chatloop.JournalBeginResult{}, xerrors.Errorf("unexpected chat tool call status: %s", row.Status)
 	}
 }
 
@@ -473,7 +529,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 		ID:          state.id,
 	})
 	if err != nil {
-		return chatloop.JournalCompleteResult{}, xerrors.Errorf("complete chat tool call: %w", err)
+		return chatloop.JournalCompleteResult{}, taskRetryableError{err: xerrors.Errorf("complete chat tool call: %w", err)}
 	}
 	if rows == 1 {
 		return chatloop.JournalCompleteResult{
@@ -486,7 +542,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 	// or if it was already canceled or committed.
 	existing, err := j.store.GetChatToolCallByID(persistCtx, state.id)
 	if err != nil {
-		return chatloop.JournalCompleteResult{}, xerrors.Errorf("reload chat tool call after CAS miss: %w", err)
+		return chatloop.JournalCompleteResult{}, taskRetryableError{err: xerrors.Errorf("reload chat tool call after CAS miss: %w", err)}
 	}
 	switch existing.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
@@ -532,6 +588,13 @@ func (j *dbToolCallJournal) expireOnResume(
 		return chatloop.JournalBeginResult{}, xerrors.Errorf("marshal expired tool call record: %w", err)
 	}
 	completedAt := j.clock.Now().UTC()
+	// Cap the billable completion timestamp at startedAt + budget so pod
+	// downtime past the deadline is never billed as active tool runtime.
+	if !startedAt.IsZero() && budget > 0 {
+		if budgetEnd := startedAt.Add(budget); completedAt.After(budgetEnd) {
+			completedAt = budgetEnd
+		}
+	}
 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalPersistTimeout)
 	defer cancel()
@@ -543,7 +606,7 @@ func (j *dbToolCallJournal) expireOnResume(
 		ID:          callID,
 	})
 	if err != nil {
-		return chatloop.JournalBeginResult{}, xerrors.Errorf("expire chat tool call: %w", err)
+		return chatloop.JournalBeginResult{}, taskRetryableError{err: xerrors.Errorf("expire chat tool call: %w", err)}
 	}
 	if rows == 1 {
 		return chatloop.JournalBeginResult{
@@ -556,7 +619,7 @@ func (j *dbToolCallJournal) expireOnResume(
 
 	existing, err := j.store.GetChatToolCallByID(persistCtx, callID)
 	if err != nil {
-		return chatloop.JournalBeginResult{}, xerrors.Errorf("reload chat tool call after expire CAS miss: %w", err)
+		return chatloop.JournalBeginResult{}, taskRetryableError{err: xerrors.Errorf("reload chat tool call after expire CAS miss: %w", err)}
 	}
 	switch existing.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
@@ -629,14 +692,16 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 		)
 		payload := workspacetools.ExecuteResult{
 			Success:             false,
+			ExitCode:            -1,
 			Error:               msg,
 			BackgroundProcessID: callID.String(),
-			Running:             true,
 		}
+		// Match workspacetools.Execute / chattool.CancelToolCall: return a
+		// top-level ExecuteResult JSON object (not double-wrapped inside
+		// {"error": "..."}) so UI renderers can associate background_process_id.
 		data, err := json.Marshal(payload)
 		if err == nil {
-			resp := fantasy.NewTextErrorResponse(string(data))
-			return resp
+			return fantasy.NewTextResponse(string(data))
 		}
 		return fantasy.NewTextErrorResponse(msg)
 	}

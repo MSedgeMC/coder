@@ -2148,6 +2148,7 @@ func (q *querier) CommitChatToolCallsByMessage(ctx context.Context, arg database
 }
 
 func (q *querier) CompleteChatToolCall(ctx context.Context, arg database.CompleteChatToolCallParams) (int64, error) {
+	// Hot-path daemon completion CAS called by chatd workers under AsChatd.
 	if err := q.authorizeContext(ctx, policy.ActionUpdate, rbac.ResourceChat); err != nil {
 		return 0, err
 	}
@@ -2993,6 +2994,7 @@ func (q *querier) DisableForeignKeysAndTriggers(ctx context.Context) error {
 }
 
 func (q *querier) DispatchChatToolCall(ctx context.Context, arg database.DispatchChatToolCallParams) (database.DispatchChatToolCallRow, error) {
+	// Hot-path daemon dispatch fence called by chatd workers under AsChatd.
 	if err := q.authorizeContext(ctx, policy.ActionUpdate, rbac.ResourceChat); err != nil {
 		return database.DispatchChatToolCallRow{}, err
 	}
@@ -4059,6 +4061,7 @@ func (q *querier) GetChatSystemPromptConfig(ctx context.Context) (database.GetCh
 }
 
 func (q *querier) GetChatToolCallByID(ctx context.Context, id uuid.UUID) (database.GetChatToolCallByIDRow, error) {
+	// Hot-path daemon lookup called by chatd workers under AsChatd.
 	if err := q.authorizeContext(ctx, policy.ActionRead, rbac.ResourceChat); err != nil {
 		return database.GetChatToolCallByIDRow{}, err
 	}

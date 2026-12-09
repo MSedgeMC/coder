@@ -723,7 +723,7 @@ func (s *taskStarter) runGenerationStep(
 	if ctx.Err() != nil && errors.Is(actionErr, context.Canceled) {
 		return input, false, errors.Join(errTaskExpectedExit, xerrors.Errorf("generation action: %w", actionErr), ctx.Err())
 	}
-	if errors.Is(actionErr, errTaskExpectedExit) {
+	if errors.Is(actionErr, errTaskExpectedExit) || errors.Is(actionErr, errTaskRetryable) {
 		return input, false, xerrors.Errorf("generation action: %w", actionErr)
 	}
 	classified := chaterror.Classify(actionErr)
@@ -1939,16 +1939,17 @@ func (s *taskStarter) afterGenerationOutcome(ctx context.Context, outcome genera
 
 func stepDataFromPersisted(step chatloop.PersistedStep) stepData {
 	return stepData{
-		Content:              step.Content,
-		Usage:                step.Usage,
-		ContextLimit:         step.ContextLimit,
-		Runtime:              step.Runtime,
-		ProviderResponseID:   step.ProviderResponseID,
-		BatchRuntime:         step.BatchRuntime,
-		BatchBilledCalls:     step.BatchBilledCalls,
-		ToolCallCreatedAt:    step.ToolCallCreatedAt,
-		ToolResultCreatedAt:  step.ToolResultCreatedAt,
-		ReasoningStartedAt:   step.ReasoningStartedAt,
-		ReasoningCompletedAt: step.ReasoningCompletedAt,
+		Content:                     step.Content,
+		Usage:                       step.Usage,
+		ContextLimit:                step.ContextLimit,
+		Runtime:                     step.Runtime,
+		ProviderResponseID:          step.ProviderResponseID,
+		BatchRuntime:                step.BatchRuntime,
+		BatchBilledCalls:            step.BatchBilledCalls,
+		ToolCallCreatedAt:           step.ToolCallCreatedAt,
+		ToolResultCreatedAt:         step.ToolResultCreatedAt,
+		ToolResultMCPServerConfigID: step.ToolResultMCPServerConfigID,
+		ReasoningStartedAt:          step.ReasoningStartedAt,
+		ReasoningCompletedAt:        step.ReasoningCompletedAt,
 	}
 }

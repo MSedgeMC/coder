@@ -93,6 +93,10 @@ type PersistedStep struct {
 	// Applied by the persistence layer to set CreatedAt
 	// on persisted tool-result ChatMessageParts.
 	ToolResultCreatedAt map[string]time.Time
+	// ToolResultMCPServerConfigID maps tool-call IDs to the persisted MCP
+	// server config ID recovered from durable journal replay, so
+	// attribution survives even if the server is unavailable on retry.
+	ToolResultMCPServerConfigID map[string]uuid.UUID
 	// ReasoningStartedAt and ReasoningCompletedAt are parallel
 	// slices indexed by the occurrence order of reasoning
 	// content in Content. The persistence layer walks reasoning
@@ -672,10 +676,17 @@ func ExecuteLocalTools(ctx context.Context, opts ExecuteLocalToolsOptions) (Pers
 	if batchErr != nil {
 		return PersistedStep{}, batchErr
 	}
+	var toolResultMCPConfigIDs map[string]uuid.UUID
 	for _, execution := range toolExecutions {
 		tr := execution.content
 		completedAt := execution.interval.End
 		recordToolResultTimestamp(&result, tr.ToolCallID, completedAt)
+		if execution.mcpServerConfigID != uuid.Nil {
+			if toolResultMCPConfigIDs == nil {
+				toolResultMCPConfigIDs = make(map[string]uuid.UUID)
+			}
+			toolResultMCPConfigIDs[tr.ToolCallID] = execution.mcpServerConfigID
+		}
 		publishToolAttachments(ctx, opts.Logger, tr, completedAt, publishMessagePart)
 		ssePart := chatprompt.PartFromContentWithLogger(ctx, opts.Logger, tr)
 		ssePart.CreatedAt = &completedAt
@@ -694,10 +705,11 @@ func ExecuteLocalTools(ctx context.Context, opts ExecuteLocalToolsOptions) (Pers
 	}
 	billedIntervals := billableBatchIntervals(toolExecutions, opts.UnbilledToolNames)
 	return PersistedStep{
-		Content:             result.content,
-		ToolResultCreatedAt: result.toolResultCreatedAt,
-		BatchRuntime:        BilledIntervalsDuration(billedIntervals),
-		BatchBilledCalls:    len(billedIntervals),
+		Content:                     result.content,
+		ToolResultCreatedAt:         result.toolResultCreatedAt,
+		ToolResultMCPServerConfigID: toolResultMCPConfigIDs,
+		BatchRuntime:                BilledIntervalsDuration(billedIntervals),
+		BatchBilledCalls:            len(billedIntervals),
 	}, nil
 }
 
@@ -1228,9 +1240,10 @@ func metadataResponseID(metadata fantasy.ProviderMetadata) string {
 }
 
 type toolExecutionResult struct {
-	content  fantasy.ToolResultContent
-	interval BilledInterval
-	fatalErr error
+	content           fantasy.ToolResultContent
+	interval          BilledInterval
+	mcpServerConfigID uuid.UUID
+	fatalErr          error
 }
 
 type toolBatch struct {
@@ -1289,6 +1302,25 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 	}
 	b.notifyStepToolCallObservers(observed)
 
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
+
+	var (
+		fatalMu    sync.Mutex
+		firstFatal error
+	)
+	recordFatal := func(err error) {
+		if err == nil {
+			return
+		}
+		fatalMu.Lock()
+		if firstFatal == nil {
+			firstFatal = err
+		}
+		fatalMu.Unlock()
+		cancelBatch()
+	}
+
 	recorder := b.opts.BillingRecorder
 	executions := make([]toolExecutionResult, len(localToolCalls))
 	runCall := func(i int, tc fantasy.ToolCallContent, startedAt time.Time) {
@@ -1316,7 +1348,11 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 				}
 			}
 			executions[i].content = outcome.content
+			executions[i].mcpServerConfigID = outcome.mcpServerConfigID
 			executions[i].fatalErr = outcome.fatalErr
+			if outcome.fatalErr != nil {
+				recordFatal(outcome.fatalErr)
+			}
 			if !outcome.startedAt.IsZero() {
 				executions[i].interval.Start = outcome.startedAt
 				if recorder != nil {
@@ -1333,9 +1369,9 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 			}
 			toolSpan.End(toolSpanError(execErr, executions[i].content))
 		}()
-		callCtx := ctx
+		callCtx := batchCtx
 		if b.opts.ToolCallContext != nil {
-			callCtx = b.opts.ToolCallContext(ctx, tc)
+			callCtx = b.opts.ToolCallContext(batchCtx, tc)
 		}
 		outcome, execErr = b.runOneWithJournal(callCtx, tc, startedAt, startRun)
 	}
@@ -1360,10 +1396,16 @@ func (b *toolBatch) runWithErr(ctx context.Context, localToolCalls []fantasy.Too
 	}
 	wg.Wait()
 
+	if firstFatal != nil {
+		return nil, firstFatal
+	}
 	for i := range executions {
 		if !slices.Contains(serialIndexes, i) && executions[i].fatalErr != nil {
 			return nil, executions[i].fatalErr
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	// Reconcile concurrent results before serial tools inspect shared state.
@@ -1498,10 +1540,11 @@ func exclusiveToolSkippedErrorMessage(toolName string) string {
 }
 
 type runOneOutcome struct {
-	content     fantasy.ToolResultContent
-	startedAt   time.Time
-	completedAt time.Time
-	fatalErr    error
+	content           fantasy.ToolResultContent
+	startedAt         time.Time
+	completedAt       time.Time
+	mcpServerConfigID uuid.UUID
+	fatalErr          error
 }
 
 func (b *toolBatch) toolResultFromRecord(tc fantasy.ToolCallContent, rec chatprompt.ToolCallRecord, decodeErr error) fantasy.ToolResultContent {
@@ -1555,6 +1598,34 @@ func (b *toolBatch) runOneWithJournal(
 		}
 	}()
 
+	// Check the journal for an already-terminal (completed/expired) receipt
+	// before tool registry / active checks so a completed call replays even if
+	// its MCP server disappeared or was disabled before retry.
+	if b.opts.Journal != nil && tc.ToolName != chattool.FindToolsName {
+		termRes, found, termErr := b.opts.Journal.LookupTerminal(taskCtx, tc)
+		if termErr != nil {
+			outcome.fatalErr = termErr
+			return outcome, termErr
+		}
+		if found {
+			switch termRes.Action {
+			case JournalActionFenceLost:
+				fenceErr := termRes.FenceError
+				if fenceErr == nil {
+					fenceErr = xerrors.New("tool call journal fence lost")
+				}
+				outcome.fatalErr = fenceErr
+				return outcome, fenceErr
+			case JournalActionReplay:
+				outcome.content = b.toolResultFromRecord(tc, termRes.Record, termRes.DecodeError)
+				outcome.startedAt = termRes.StartedAt
+				outcome.completedAt = termRes.CompletedAt
+				outcome.mcpServerConfigID = termRes.Record.MCPServerConfigID
+				return outcome, nil
+			}
+		}
+	}
+
 	_, isProviderRunner := b.providerRunners[tc.ToolName]
 	if !isProviderRunner && !isToolActive(tc.ToolName, b.opts.ActiveTools) && !b.opts.AllowInactiveTools[tc.ToolName] {
 		result.Result = fantasy.ToolResultOutputContentError{
@@ -1593,6 +1664,7 @@ func (b *toolBatch) runOneWithJournal(
 			outcome.content = b.toolResultFromRecord(tc, beginRes.Record, beginRes.DecodeError)
 			outcome.startedAt = beginRes.StartedAt
 			outcome.completedAt = beginRes.CompletedAt
+			outcome.mcpServerConfigID = beginRes.Record.MCPServerConfigID
 			return outcome, nil
 		case JournalActionRun:
 			journalActive = true
@@ -1638,15 +1710,18 @@ func (b *toolBatch) runOneWithJournal(
 		Input: tc.Input,
 	})
 
-	// Outer task context canceled: leave the journal row in 'dispatched' so
-	// its original deadline_at is preserved on retry.
+	// Outer task/batch context canceled: leave the journal row in 'dispatched'
+	// so its original deadline_at is preserved on retry, and mark fatalErr so
+	// metrics, billing completion, observers, serial calls, and SSE publishing
+	// are skipped.
 	if journalActive && taskCtx.Err() != nil {
 		if err != nil {
 			result.Result = fantasy.ToolResultOutputContentError{Error: err}
 			result.ClientMetadata = resp.Metadata
 		}
 		outcome.content = result
-		return outcome, err
+		outcome.fatalErr = taskCtx.Err()
+		return outcome, taskCtx.Err()
 	}
 
 	// Per-call budget expired while the outer task context is still alive.
@@ -1670,6 +1745,7 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, fenceErr
 		}
 		outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
+		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
 		if !completeRes.CompletedAt.IsZero() {
 			outcome.completedAt = completeRes.CompletedAt
 		} else {
@@ -1787,6 +1863,7 @@ func (b *toolBatch) runOneWithJournal(
 		}
 		if completeRes.Replay {
 			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
+			outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
 			if !completeRes.CompletedAt.IsZero() {
 				outcome.completedAt = completeRes.CompletedAt
 			} else {
@@ -1794,6 +1871,7 @@ func (b *toolBatch) runOneWithJournal(
 			}
 			return outcome, nil
 		}
+		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
 		outcome.completedAt = completedAt
 	}
 

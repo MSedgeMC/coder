@@ -56,15 +56,29 @@ func MarshalToolCallRecord(record ToolCallRecord) ([]byte, error) {
 }
 
 // UnmarshalToolCallRecord decodes raw jsonb bytes from chat_tool_calls.result.
-// Unknown versions or malformed JSON return an error; callers must never fall
-// back to re-executing a tool on decode error.
+// Unknown versions, malformed JSON, or a missing response object return an
+// error; callers must never fall back to re-executing a tool on decode error.
 func UnmarshalToolCallRecord(raw []byte) (ToolCallRecord, error) {
-	var record ToolCallRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
+	var envelope struct {
+		Version           int                   `json:"v"`
+		Response          *fantasy.ToolResponse `json:"response"`
+		ProviderMetadata  json.RawMessage       `json:"provider_metadata,omitempty"`
+		MCPServerConfigID uuid.UUID             `json:"mcp_server_config_id,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return ToolCallRecord{}, xerrors.Errorf("decode tool call record: %w", err)
 	}
-	if record.Version != ToolCallRecordVersion {
-		return ToolCallRecord{}, xerrors.Errorf("unsupported tool call record version: %d", record.Version)
+	if envelope.Version != ToolCallRecordVersion {
+		return ToolCallRecord{}, xerrors.Errorf("unsupported tool call record version: %d", envelope.Version)
+	}
+	if envelope.Response == nil {
+		return ToolCallRecord{}, xerrors.New("tool call record missing response")
+	}
+	record := ToolCallRecord{
+		Version:           envelope.Version,
+		Response:          *envelope.Response,
+		ProviderMetadata:  envelope.ProviderMetadata,
+		MCPServerConfigID: envelope.MCPServerConfigID,
 	}
 	record.Response.Content = decodeNulInString(record.Response.Content)
 	record.Response.Metadata = decodeNulInString(record.Response.Metadata)

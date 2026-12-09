@@ -196,14 +196,18 @@ func Execute(ctx context.Context, conn workspacesdk.AgentConn, req ExecuteReques
 		}
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, waitTimeout)
-	defer cancel()
-
 	start := time.Now()
 	if !req.StartedAt.IsZero() {
 		start = req.StartedAt
 	}
-	resp, err := conn.StartProcess(cmdCtx, workspacesdk.StartProcessRequest{
+
+	// StartProcess must not share a zero/tiny waitTimeout context so retries
+	// arriving in the post-timeout headroom window can still re-attach to the
+	// deduplicated process ID on the agent and take a snapshot.
+	startTimeout := max(waitTimeout, snapshotTimeout)
+	startCtx, cancelStart := context.WithTimeout(ctx, startTimeout)
+	defer cancelStart()
+	resp, err := conn.StartProcess(startCtx, workspacesdk.StartProcessRequest{
 		Command:    command,
 		WorkDir:    req.WorkDir,
 		Env:        env,
@@ -214,7 +218,14 @@ func Execute(ctx context.Context, conn workspacesdk.AgentConn, req ExecuteReques
 		return StartErrorResult("start process", err), nil
 	}
 
-	result := waitForProcess(cmdCtx, ctx, conn, resp.ID, timeout, req.Names)
+	var result ExecuteResult
+	if waitTimeout == 0 {
+		result = snapshotTimedOutProcess(ctx, conn, resp.ID, timeout, req.Names)
+	} else {
+		cmdCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+		result = waitForProcess(cmdCtx, ctx, conn, resp.ID, timeout, req.Names)
+	}
 	wallDuration := time.Since(start)
 	if wallDuration < 0 {
 		wallDuration = 0
@@ -365,6 +376,42 @@ func ExitedResult(resp workspacesdk.ProcessOutputResponse) ExecuteResult {
 		Output:    truncateOutput(resp.Output),
 		ExitCode:  exitCode,
 		Truncated: resp.Truncated,
+	}
+}
+
+// snapshotTimedOutProcess takes a single non-blocking snapshot after a
+// command's declared timeout has already elapsed (for example when retrying in
+// the headroom window). If the process already exited, it returns the normal
+// ExitedResult; otherwise it returns the standard timeout result with the
+// background process ID and output so far.
+func snapshotTimedOutProcess(
+	parentCtx context.Context,
+	conn workspacesdk.AgentConn,
+	processID string,
+	timeout time.Duration,
+	_ ToolNames,
+) ExecuteResult {
+	bgCtx, bgCancel := context.WithTimeout(parentCtx, snapshotTimeout)
+	defer bgCancel()
+	resp, err := conn.ProcessOutput(bgCtx, processID, nil)
+	if err != nil {
+		return ExecuteResult{
+			Success:             false,
+			ExitCode:            -1,
+			Error:               fmt.Sprintf("command timed out after %s; failed to get output: %v", timeout, err),
+			BackgroundProcessID: processID,
+		}
+	}
+	if !resp.Running {
+		return ExitedResult(resp)
+	}
+	return ExecuteResult{
+		Success:             false,
+		Output:              truncateOutput(resp.Output),
+		ExitCode:            -1,
+		Error:               fmt.Sprintf("command timed out after %s", timeout),
+		Truncated:           resp.Truncated,
+		BackgroundProcessID: processID,
 	}
 }
 

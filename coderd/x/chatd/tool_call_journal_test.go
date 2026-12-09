@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	fantasyopenai "charm.land/fantasy/providers/openai"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -476,13 +477,18 @@ func TestToolCallJournal_AtMostOnceVsReadOnlyMCPAndExpiry(t *testing.T) {
 	require.True(t, isTxt, "expired wait_agent must be a non-error text result")
 	require.Contains(t, txtWait.Text, `"timed_out":true`)
 
-	// Check call-exec: error with background_process_id.
+	// Check call-exec: structured ExecuteResult JSON with exit_code=-1 and background_process_id.
 	trExec, ok := fantasy.AsContentType[fantasy.ToolResultContent](step.Content[3])
 	require.True(t, ok)
-	errExec, isErr := trExec.Result.(fantasy.ToolResultOutputContentError)
-	require.True(t, isErr)
-	require.Contains(t, errExec.Error.Error(), "exceeded its time budget")
-	require.Contains(t, errExec.Error.Error(), ids["call-exec"].String())
+	txtExec, isTxt := trExec.Result.(fantasy.ToolResultOutputContentText)
+	require.True(t, isTxt, "expired execute must emit top-level ExecuteResult JSON, not double-wrapped error string")
+	var execRes workspacetools.ExecuteResult
+	require.NoError(t, json.Unmarshal([]byte(txtExec.Text), &execRes))
+	require.False(t, execRes.Success)
+	require.Equal(t, -1, execRes.ExitCode)
+	require.False(t, execRes.Running)
+	require.Equal(t, ids["call-exec"].String(), execRes.BackgroundProcessID)
+	require.Contains(t, execRes.Error, "exceeded its time budget")
 }
 
 func TestToolCallJournal_ZombieFenceAndSerialHaltAndCASBlock(t *testing.T) {
@@ -929,6 +935,520 @@ func TestToolCallJournal_InFlightBudgetExpiryAndStarvedChatFullBudget(t *testing
 	row, err := env.db.GetChatToolCallByID(ctx, ids["call-expire"])
 	require.NoError(t, err)
 	require.Equal(t, database.ChatToolCallStatusExpired, row.Status)
+}
+
+func TestToolCallJournal_StaleRunnerBlockedOnAlreadyDispatchedRow(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-live", "srv__mutate", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-live", ToolName: "srv__mutate", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	// Pod B acquires ownership and dispatches call-live as 'dispatched'.
+	podBRunnerID := uuid.New()
+	_, err := env.rawDB.ExecContext(ctx, `UPDATE chats SET runner_id = $1 WHERE id = $2`, podBRunnerID, env.chat.ID)
+	require.NoError(t, err)
+
+	_, err = env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             ids["call-live"],
+		MessageID:      env.assistantMsgID,
+		ToolName:       "srv__mutate",
+		RecoveryClass:  recoveryClassAtMostOnce,
+		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		StartedAt:      time.Now().UTC(),
+		ChatID:         env.chat.ID,
+		RunnerID:       podBRunnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+
+	// Case 1: Stale Pod A (old runnerID) tries Begin on the already-dispatched row.
+	// It must see JournalActionFenceLost and must NOT expire Pod B's live row.
+	staleJournal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	res, err := staleJournal.Begin(ctx, calls[0], &journalTestMCPTool{name: "srv__mutate"}, time.Now().UTC())
+	require.NoError(t, err)
+	require.Equal(t, chatloop.JournalActionFenceLost, res.Action)
+	require.ErrorIs(t, res.FenceError, errTaskExpectedExit)
+
+	row, err := env.db.GetChatToolCallByID(ctx, ids["call-live"])
+	require.NoError(t, err)
+	require.Equal(t, database.ChatToolCallStatusDispatched, row.Status, "stale runner must not mutate live dispatched row")
+
+	// Case 2: Chat moves to 'interrupting'; even Pod B must fail the dispatch fence.
+	_, err = env.rawDB.ExecContext(ctx, `UPDATE chats SET status = 'interrupting' WHERE id = $1`, env.chat.ID)
+	require.NoError(t, err)
+	podBJournal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, podBRunnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	res, err = podBJournal.Begin(ctx, calls[0], &journalTestMCPTool{name: "srv__mutate"}, time.Now().UTC())
+	require.NoError(t, err)
+	require.Equal(t, chatloop.JournalActionFenceLost, res.Action)
+	require.ErrorIs(t, res.FenceError, errTaskExpectedExit)
+}
+
+func TestToolCallJournal_ClaimLocksDispatchedRowsAgainstConcurrentComplete(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-race", "execute", json.RawMessage(`{"command":"sleep 5"}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-race", ToolName: "execute", Input: `{"command":"sleep 5"}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+	callID := ids["call-race"]
+
+	_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             callID,
+		MessageID:      env.assistantMsgID,
+		ToolName:       "execute",
+		RecoveryClass:  recoveryClassAgentDeduped,
+		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		StartedAt:      time.Now().UTC(),
+		ChatID:         env.chat.ID,
+		RunnerID:       env.runnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+
+	// Open a transaction on connection 1 that claims completed rows (locking all open rows FOR UPDATE).
+	// While tx1 holds that lock, connection 2 attempts CompleteChatToolCall.
+	// Connection 2 must block until tx1 upserts 'canceled' and commits, and then update 0 rows
+	// so no 'completed' row is ever stranded.
+	claimLocked := make(chan struct{})
+	releaseTx1 := make(chan struct{})
+	tx1Done := make(chan error, 1)
+	go func() {
+		tx1Done <- env.db.InTx(func(tx database.Store) error {
+			claimed, err := tx.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
+				ChatID:    env.chat.ID,
+				MessageID: env.assistantMsgID,
+			})
+			if err != nil {
+				return err
+			}
+			if len(claimed) != 0 {
+				return errors.New("expected 0 completed rows before upsert")
+			}
+			close(claimLocked)
+			<-releaseTx1
+			return tx.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
+				IDs:        []uuid.UUID{callID},
+				ChatID:     env.chat.ID,
+				MessageID:  env.assistantMsgID,
+				ToolNames:  []string{"execute"},
+				CanceledAt: time.Now().UTC(),
+			})
+		}, nil)
+	}()
+
+	<-claimLocked
+
+	completeDone := make(chan int64, 1)
+	completeErr := make(chan error, 1)
+	go func() {
+		n, err := env.db.CompleteChatToolCall(ctx, database.CompleteChatToolCallParams{
+			Status:      database.ChatToolCallStatusCompleted,
+			Result:      json.RawMessage(`{"v":1,"response":{"content":"late"}}`),
+			CompletedAt: time.Now().UTC(),
+			ID:          callID,
+		})
+		if err != nil {
+			completeErr <- err
+			return
+		}
+		completeDone <- n
+	}()
+
+	// Verify CompleteChatToolCall blocks while tx1 holds the FOR UPDATE lock on the dispatched row.
+	select {
+	case n := <-completeDone:
+		t.Fatalf("CompleteChatToolCall must block until claim tx commits, got %d rows early", n)
+	case err := <-completeErr:
+		t.Fatalf("unexpected complete error: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(releaseTx1)
+	require.NoError(t, <-tx1Done)
+	select {
+	case err := <-completeErr:
+		require.NoError(t, err)
+	case n := <-completeDone:
+		require.Equal(t, int64(0), n, "late CompleteChatToolCall must update 0 rows after cancel commits")
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for CompleteChatToolCall")
+	}
+
+	row, err := env.db.GetChatToolCallByID(ctx, callID)
+	require.NoError(t, err)
+	require.Equal(t, database.ChatToolCallStatusCanceled, row.Status)
+	require.False(t, row.Result.Valid)
+}
+
+func TestExecuteResumesInHeadroomWindowWithZeroRemainingTimeout(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	dispatchedAt := time.Now().Add(-15 * time.Second)
+	ctx = chattool.WithToolCallBudget(ctx, chattool.ToolCallBudget{
+		DispatchedAt:         dispatchedAt,
+		RemainingDeclared:    0, // Declared timeout elapsed; retrying inside 2m headroom window.
+		HasRemainingDeclared: true,
+	})
+
+	var startCtxErr error
+	var snapshotOpts *workspacesdk.ProcessOutputOptions
+	fakeConn := &fakeHeadroomConn{
+		onStart: func(c context.Context) {
+			startCtxErr = c.Err()
+		},
+		onOutput: func(opts *workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error) {
+			snapshotOpts = opts
+			return workspacesdk.ProcessOutputResponse{
+				Output:  "partial progress\n",
+				Running: true,
+			}, nil
+		},
+	}
+
+	tool := chattool.Execute(chattool.ExecuteOptions{
+		GetWorkspaceConn: func(context.Context) (workspacesdk.AgentConn, error) {
+			return fakeConn, nil
+		},
+	})
+	resp, err := tool.Run(ctx, fantasy.ToolCall{
+		ID:    "call-exec-headroom",
+		Name:  chattool.ExecuteToolName,
+		Input: `{"command":"sleep 60","timeout":"10s"}`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, startCtxErr, "StartProcess must NOT receive an already-expired 0s context")
+	require.Nil(t, snapshotOpts, "headroom retry must take a non-blocking snapshot")
+
+	var result workspacetools.ExecuteResult
+	require.NoError(t, json.Unmarshal([]byte(resp.Content), &result))
+	require.False(t, result.Success)
+	require.Equal(t, -1, result.ExitCode)
+	require.Equal(t, "proc-headroom", result.BackgroundProcessID)
+	require.Equal(t, "partial progress\n", result.Output)
+	require.Contains(t, result.Error, "command timed out after 10s")
+	require.GreaterOrEqual(t, result.WallDurationMs, int64(14_000))
+}
+
+type fakeHeadroomConn struct {
+	workspacesdk.AgentConn
+	onStart  func(context.Context)
+	onOutput func(*workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error)
+}
+
+func (f *fakeHeadroomConn) StartProcess(ctx context.Context, _ workspacesdk.StartProcessRequest) (workspacesdk.StartProcessResponse, error) {
+	if f.onStart != nil {
+		f.onStart(ctx)
+	}
+	if ctx.Err() != nil {
+		return workspacesdk.StartProcessResponse{}, ctx.Err()
+	}
+	return workspacesdk.StartProcessResponse{ID: "proc-headroom"}, nil
+}
+
+func (f *fakeHeadroomConn) ProcessOutput(_ context.Context, _ string, opts *workspacesdk.ProcessOutputOptions) (workspacesdk.ProcessOutputResponse, error) {
+	return f.onOutput(opts)
+}
+
+func TestToolCallJournal_ReplayMissingMCPToolPreservesConfigIDAndResult(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-gone", "gone_srv__action", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-gone", ToolName: "gone_srv__action", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+	mcpConfigID := uuid.New()
+
+	// Seed completed receipt for gone_srv__action including its MCPServerConfigID.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             ids["call-gone"],
+		MessageID:      env.assistantMsgID,
+		ToolName:       "gone_srv__action",
+		RecoveryClass:  recoveryClassAtMostOnce,
+		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		StartedAt:      now,
+		ChatID:         env.chat.ID,
+		RunnerID:       env.runnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+	encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
+		Version:           chatprompt.ToolCallRecordVersion,
+		Response:          fantasy.NewTextResponse(`{"done":true}`),
+		MCPServerConfigID: mcpConfigID,
+	})
+	require.NoError(t, err)
+	_, err = env.db.CompleteChatToolCall(ctx, database.CompleteChatToolCallParams{
+		Status:      database.ChatToolCallStatusCompleted,
+		Result:      json.RawMessage(encoded),
+		CompletedAt: now.Add(time.Second),
+		ID:          ids["call-gone"],
+	})
+	require.NoError(t, err)
+
+	// Retry with empty Tools and ActiveTools (MCP server disappeared).
+	journal := newDBToolCallJournal(env.db, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	step, err := chatloop.ExecuteLocalTools(ctx, chatloop.ExecuteLocalToolsOptions{
+		Tools:       nil,
+		ActiveTools: []string{"some_other_tool"},
+		ToolCalls:   calls,
+		Journal:     journal,
+		Logger:      testutil.Logger(t),
+		Clock:       quartz.NewReal(),
+	})
+	require.NoError(t, err)
+	require.Len(t, step.Content, 1)
+	tr, ok := fantasy.AsContentType[fantasy.ToolResultContent](step.Content[0])
+	require.True(t, ok)
+	txt, isTxt := tr.Result.(fantasy.ToolResultOutputContentText)
+	require.True(t, isTxt, "completed MCP receipt must replay instead of returning Tool not found")
+	require.JSONEq(t, `{"done":true}`, txt.Text)
+	require.Equal(t, mcpConfigID, step.ToolResultMCPServerConfigID["call-gone"])
+
+	// Confirm buildCommitStepMessages carries the recovered MCPServerConfigID into persisted rows.
+	built, err := buildCommitStepMessages(buildCommitStepMessagesInput{
+		modelConfigID: env.modelConfigID,
+		step:          stepDataFromPersisted(step),
+		logger:        testutil.Logger(t),
+	})
+	require.NoError(t, err)
+	parts, err := chatprompt.ParseContent(database.ChatMessage{
+		Content:        built.Messages[0].Content,
+		ContentVersion: chatprompt.CurrentContentVersion,
+	})
+	require.NoError(t, err)
+	require.Equal(t, mcpConfigID, parts[0].MCPServerConfigID.UUID)
+}
+
+func TestToolCallJournal_TransientDBErrorIsRetryableAndExpireCapsBilling(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-retry", "read_file", json.RawMessage(`{}`)),
+	})
+	calls := []fantasy.ToolCallContent{
+		{ToolCallID: "call-retry", ToolName: "read_file", Input: `{}`},
+	}
+	ids := chattool.ToolCallIDs(env.chat.ID, env.assistantMsgID, calls)
+
+	// 1. Transient DB error during Complete returns taskRetryableError (not non-retryable).
+	failingStore := &failCompleteStore{Store: env.db}
+	journal := newDBToolCallJournal(failingStore, quartz.NewReal(), testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	_, err := chatloop.ExecuteLocalTools(ctx, chatloop.ExecuteLocalToolsOptions{
+		Tools: []fantasy.AgentTool{&journalTestMCPTool{
+			name: "read_file",
+			run: func(_ context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				return fantasy.NewTextResponse("ok"), nil
+			},
+		}},
+		ToolCalls: calls,
+		Journal:   journal,
+		Logger:    testutil.Logger(t),
+		Clock:     quartz.NewReal(),
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, errTaskRetryable, "transient journal DB error must unwrap to errTaskRetryable")
+
+	// 2. expireOnResume caps billable CompletedAt at startedAt + budget (not hours of downtime).
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	_, err = env.rawDB.ExecContext(ctx, `
+		UPDATE chat_tool_calls
+		SET started_at = $1, dispatched_at = $1, deadline_at = $2
+		WHERE id = $3
+	`, t0, t0.Add(15*time.Minute), ids["call-retry"])
+	require.NoError(t, err)
+
+	clk := quartz.NewMock(t)
+	clk.Set(t0.Add(5 * time.Hour)) // Pod wakes up 5 hours later.
+	journal2 := newDBToolCallJournal(env.db, clk, testutil.Logger(t), env.chat, env.runnerID, env.chat.HistoryVersion, env.assistantMsgID, ids, nil, 0, nil)
+	step, err := chatloop.ExecuteLocalTools(ctx, chatloop.ExecuteLocalToolsOptions{
+		Tools: []fantasy.AgentTool{&journalTestMCPTool{
+			name: "read_file",
+			run: func(_ context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				t.Fatal("expired call must not run")
+				return fantasy.ToolResponse{}, nil
+			},
+		}},
+		ToolCalls: calls,
+		Journal:   journal2,
+		Logger:    testutil.Logger(t),
+		Clock:     clk,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Minute, step.BatchRuntime, "billable runtime must be capped at budget, not 5h downtime")
+}
+
+type failCompleteStore struct {
+	database.Store
+}
+
+func (*failCompleteStore) CompleteChatToolCall(_ context.Context, _ database.CompleteChatToolCallParams) (int64, error) {
+	return 0, context.DeadlineExceeded
+}
+
+func TestComputerWaitDurationLargeOpenAIDesktopAndRecordPostgresRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Large 1440x900+ OpenAI desktop coordinates must not invalidate wait durations.
+	openAIInput := `{"actions":[{"type":"click","x":1400,"y":850,"button":"left"},{"type":"wait"},{"type":"wait"},{"type":"wait"}]}`
+	require.Equal(t, 3*time.Second, computerWaitDuration(openAIInput))
+
+	// Single-action overflow clamp must not wrap around.
+	require.Equal(t, 300*time.Second, computerWaitDuration(`{"action":"wait","duration":999999999999999999}`))
+
+	// Real Postgres JSONB round-trip with binary media, registered OpenAI provider
+	// metadata, NUL bytes, and literal sentinel.
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-media", "computer", json.RawMessage(`{"action":"screenshot"}`)),
+	})
+	callID := chattool.ToolCallID(env.chat.ID, env.assistantMsgID, "call-media")
+	_, err := env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             callID,
+		MessageID:      env.assistantMsgID,
+		ToolName:       "computer",
+		RecoveryClass:  recoveryClassAgentDeduped,
+		BudgetMs:       int64((5 * time.Minute).Milliseconds()),
+		StartedAt:      time.Now().UTC(),
+		ChatID:         env.chat.ID,
+		RunnerID:       env.runnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+
+	pngBytes := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01, 0x02}
+	origMeta := fantasy.ProviderMetadata{
+		fantasyopenai.Name: &fantasyopenai.ComputerCallOutputOptions{Detail: "original"},
+	}
+	origRec := chatprompt.ToolCallRecord{
+		Version: chatprompt.ToolCallRecordVersion,
+		Response: fantasy.ToolResponse{
+			Type:      "image",
+			Content:   "screen\x00with\uE000sentinel",
+			Data:      pngBytes,
+			MediaType: "image/png",
+			Filename:  "shot.png",
+		},
+		ProviderMetadata: chatprompt.MarshalProviderMetadata(origMeta),
+	}
+	encoded, err := chatprompt.MarshalToolCallRecord(origRec)
+	require.NoError(t, err)
+
+	rows, err := env.db.CompleteChatToolCall(ctx, database.CompleteChatToolCallParams{
+		Status:      database.ChatToolCallStatusCompleted,
+		Result:      json.RawMessage(encoded),
+		CompletedAt: time.Now().UTC(),
+		ID:          callID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), rows)
+
+	loaded, err := env.db.GetChatToolCallByID(ctx, callID)
+	require.NoError(t, err)
+	decoded, err := chatprompt.UnmarshalToolCallRecord(loaded.Result.RawMessage)
+	require.NoError(t, err)
+	require.Equal(t, pngBytes, decoded.Response.Data)
+	require.Equal(t, "screen\x00with\uE000sentinel", decoded.Response.Content)
+	rehydrated := chatprompt.UnmarshalProviderMetadata(testutil.Logger(t), decoded.ProviderMetadata)
+	opts, ok := rehydrated[fantasyopenai.Name].(*fantasyopenai.ComputerCallOutputOptions)
+	require.True(t, ok, "OpenAI ComputerCallOutputOptions must rehydrate via Fantasy registry")
+	require.Equal(t, "original", opts.Detail)
+}
+
+func TestOwnedInterrupt_DeduplicatesBufferedAttachmentsAndClosesDynamicSibling(t *testing.T) {
+	t.Parallel()
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+		codersdk.ChatMessageToolCall("call-attach", "attach_file", json.RawMessage(`{}`)),
+		codersdk.ChatMessageToolCall("call-dyn", "client_dynamic_tool", json.RawMessage(`{}`)),
+	})
+	// Mark client_dynamic_tool as a dynamic tool on the chat.
+	_, err := env.rawDB.ExecContext(ctx, `UPDATE chats SET dynamic_tools = '[{"name":"client_dynamic_tool"}]'::jsonb WHERE id = $1`, env.chat.ID)
+	require.NoError(t, err)
+	chat, err := env.db.GetChatByID(ctx, env.chat.ID)
+	require.NoError(t, err)
+
+	fileID := uuid.New()
+	attachResp := chattool.WithAttachments(
+		fantasy.NewTextResponse(`{"attached":true}`),
+		chattool.AttachmentMetadata{FileID: fileID, MediaType: "text/plain", Name: "dup.txt"},
+	)
+	callID := chattool.ToolCallID(env.chat.ID, env.assistantMsgID, "call-attach")
+	t0 := time.Now().UTC().Truncate(time.Microsecond)
+	_, err = env.db.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+		ID:             callID,
+		MessageID:      env.assistantMsgID,
+		ToolName:       "attach_file",
+		RecoveryClass:  recoveryClassAtMostOnce,
+		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		StartedAt:      t0,
+		ChatID:         env.chat.ID,
+		RunnerID:       env.runnerID,
+		HistoryVersion: env.chat.HistoryVersion,
+	})
+	require.NoError(t, err)
+	encoded, err := chatprompt.MarshalToolCallRecord(chatprompt.ToolCallRecord{
+		Version:  chatprompt.ToolCallRecordVersion,
+		Response: attachResp,
+	})
+	require.NoError(t, err)
+	_, err = env.db.CompleteChatToolCall(ctx, database.CompleteChatToolCallParams{
+		Status:      database.ChatToolCallStatusCompleted,
+		Result:      json.RawMessage(encoded),
+		CompletedAt: t0.Add(time.Second),
+		ID:          callID,
+	})
+	require.NoError(t, err)
+
+	// Simulate buffered file-only assistant partial message emitted by ExecuteLocalTools before CommitStep.
+	dupFileRaw, err := chatprompt.MarshalParts([]codersdk.ChatMessagePart{
+		codersdk.ChatMessageFile(fileID, "text/plain", "dup.txt"),
+	})
+	require.NoError(t, err)
+	partialMessages := []chatstate.Message{{
+		Role:           database.ChatMessageRoleAssistant,
+		Content:        dupFileRaw,
+		Visibility:     database.ChatMessageVisibilityBoth,
+		ContentVersion: chatprompt.CurrentContentVersion,
+	}}
+
+	committedCancels, err := committedPendingLocalToolCancellationMessages(
+		ctx, env.db, testutil.Logger(t), chat, t0.Add(2*time.Second),
+		map[int]messagepartbuffer.ToolCompletion{}, nil,
+	)
+	require.NoError(t, err)
+
+	filtered := dropFileOnlyAssistantMessages(partialMessages)
+	require.Empty(t, filtered, "buffered file-only assistant message must be dropped when journal owns attachments")
+
+	finalMsgs := append(filtered, committedCancels...)
+	// 0: single promoted assistant file row, 1: attach_file result, 2: dynamic tool cancellation, 3: usage row.
+	require.Len(t, finalMsgs, 4)
+	require.Equal(t, database.ChatMessageRoleAssistant, finalMsgs[0].Role)
+	dynParts, err := chatprompt.ParseContent(database.ChatMessage{
+		Content:        finalMsgs[2].Content,
+		ContentVersion: chatprompt.CurrentContentVersion,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "call-dyn", dynParts[0].ToolCallID)
+	require.True(t, dynParts[0].IsError)
 }
 
 type fakeExecuteBudgetConn struct {

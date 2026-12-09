@@ -99,7 +99,10 @@ func buildCommitStepMessages(input buildCommitStepMessagesInput) (stepMessagesFo
 			createdAt = input.step.ToolResultCreatedAt[toolResult.ToolCallID]
 		}
 		var mcpConfigID uuid.UUID
-		if toolResult.ToolName != "" && len(input.toolNameToConfigID) > 0 {
+		if toolResult.ToolCallID != "" && input.step.ToolResultMCPServerConfigID != nil {
+			mcpConfigID = input.step.ToolResultMCPServerConfigID[toolResult.ToolCallID]
+		}
+		if mcpConfigID == uuid.Nil && toolResult.ToolName != "" && len(input.toolNameToConfigID) > 0 {
 			mcpConfigID = input.toolNameToConfigID[toolResult.ToolName]
 		}
 		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{

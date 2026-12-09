@@ -54,6 +54,10 @@ func TestToolCallRecordRoundTripAndUnknownVersion(t *testing.T) {
 	_, err = chatprompt.UnmarshalToolCallRecord([]byte(`{"v":99,"response":{"content":"ok"}}`))
 	require.Error(t, err)
 
+	// Missing response field in v1 must also fail decode instead of decoding as blank success.
+	_, err = chatprompt.UnmarshalToolCallRecord([]byte(`{"v":1}`))
+	require.Error(t, err)
+
 	// Malformed JSON or unknown version in ProjectedToolResultFromJournalRow
 	// resolves to an explicit indeterminate error result.
 	ts := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)

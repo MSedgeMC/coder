@@ -136,8 +136,8 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		})
 		require.NoError(t, err)
 		require.True(t, result.FinishedInterruption)
-		// Promoted assistant file row + attach_file result + slow synthetic cancellation.
-		require.Len(t, result.CancellationMessages, 3)
+		// Promoted assistant file row + attach_file result + slow synthetic cancellation + tool-batch-usage row.
+		require.Len(t, result.CancellationMessages, 4)
 		require.Equal(t, database.ChatMessageRoleAssistant, result.CancellationMessages[0].Role)
 		fileParts, err := chatprompt.ParseContent(result.CancellationMessages[0])
 		require.NoError(t, err)
@@ -153,6 +153,10 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		require.NoError(t, err)
 		require.True(t, slowParts[0].IsError)
 		require.Contains(t, string(slowParts[0].Result), "stop")
+
+		require.Equal(t, database.ChatMessageRoleTool, result.CancellationMessages[3].Role)
+		require.Equal(t, database.ChatMessageVisibilityModel, result.CancellationMessages[3].Visibility)
+		require.Equal(t, int64(1000), result.CancellationMessages[3].RuntimeMs.Int64)
 
 		// Verify journal states: completed -> committed (result cleared), pending -> canceled tombstone.
 		completedRow, err := f.DB.GetChatToolCallByID(ctx, completedID)
@@ -251,14 +255,17 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 			return err
 		})
 		require.NoError(t, err)
-		// Promoted assistant file row + attach_file result + slow cancel + promoted user message.
-		require.Len(t, steerRes.InsertedMessages, 4)
+		// Promoted assistant file row + attach_file result + slow cancel + usage row + promoted user message.
+		require.Len(t, steerRes.InsertedMessages, 5)
 		require.Equal(t, database.ChatMessageRoleAssistant, steerRes.InsertedMessages[0].Role)
 
 		attachParts, err := chatprompt.ParseContent(steerRes.InsertedMessages[1])
 		require.NoError(t, err)
 		require.False(t, attachParts[0].IsError)
 		require.JSONEq(t, `{"attached":true}`, string(attachParts[0].Result))
+
+		require.Equal(t, database.ChatMessageVisibilityModel, steerRes.InsertedMessages[3].Visibility)
+		require.Equal(t, int64(1000), steerRes.InsertedMessages[3].RuntimeMs.Int64)
 
 		row, err := f.DB.GetChatToolCallByID(ctx, completedID)
 		require.NoError(t, err)
@@ -290,5 +297,54 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		require.NoError(t, err)
 		require.Equal(t, database.ChatToolCallStatusCanceled, row.Status)
 		require.False(t, row.Result.Valid)
+	})
+
+	t.Run("ClearContextFromE0CancelsOpenToolCalls", func(t *testing.T) {
+		t.Parallel()
+		f := newTestFixture(t)
+		ctx := testutil.Context(t, testutil.WaitShort)
+		created := createTestChat(t, f)
+		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
+
+		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-done", "attach_file", "call-open", "execute")
+		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-done", "attach_file", fantasy.NewTextResponse(`{"attached":true}`))
+
+		// Also leave call-open in 'dispatched'.
+		openID := chattool.ToolCallID(chat.ID, assistantID, "call-open")
+		_, err := f.DB.DispatchChatToolCall(ctx, database.DispatchChatToolCallParams{
+			ID:             openID,
+			MessageID:      assistantID,
+			ToolName:       "execute",
+			RecoveryClass:  "agent_deduped",
+			BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+			StartedAt:      time.Now().UTC(),
+			ChatID:         chat.ID,
+			RunnerID:       chat.RunnerID.UUID,
+			HistoryVersion: chat.HistoryVersion,
+		})
+		require.NoError(t, err)
+
+		_, err = m.Update(ctx, func(tx *chatstate.Tx, _ database.Store, _ *chatstate.ChatSnapshot) error {
+			_, err := tx.FinishError(chatstate.FinishErrorInput{
+				LastError: pqtype.NullRawMessage{RawMessage: json.RawMessage(`{"message":"boom"}`), Valid: true},
+			})
+			return err
+		})
+		require.NoError(t, err)
+
+		_, err = m.Update(ctx, func(tx *chatstate.Tx, _ database.Store, _ *chatstate.ChatSnapshot) error {
+			_, err := tx.ClearContext(chatstate.ClearContextInput{
+				Messages: []chatstate.Message{userTextMessage("cleared", f.User.ID, f.Model.ID)},
+			})
+			return err
+		})
+		require.NoError(t, err)
+
+		for _, id := range []uuid.UUID{completedID, openID} {
+			row, err := f.DB.GetChatToolCallByID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, database.ChatToolCallStatusCanceled, row.Status)
+			require.False(t, row.Result.Valid)
+		}
 	})
 }

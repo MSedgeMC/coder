@@ -1002,6 +1002,12 @@ func (tx *Tx) ClearContext(input ClearContextInput) (ClearContextResult, error) 
 			"ClearContext requires boundary messages",
 		)
 	}
+	if err := tx.store.CancelChatToolCallsForChatAfterMessage(tx.ctx, database.CancelChatToolCallsForChatAfterMessageParams{
+		ChatID:       tx.chatID,
+		MinMessageID: 0,
+	}); err != nil {
+		return ClearContextResult{}, xerrors.Errorf("cancel open chat tool calls on clear context: %w", err)
+	}
 	inserted, err := tx.insertMessages(input.Messages)
 	if err != nil {
 		return ClearContextResult{}, xerrors.Errorf("insert clear boundary messages: %w", err)

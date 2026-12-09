@@ -1,19 +1,5 @@
 -- name: DispatchChatToolCall :one
-INSERT INTO chat_tool_calls (
-    id, chat_id, message_id, tool_name, status, recovery_class,
-    dispatched_at, deadline_at, started_at
-)
-SELECT
-    @id::uuid,
-    fence.id,
-    @message_id::bigint,
-    @tool_name::text,
-    'dispatched'::chat_tool_call_status,
-    @recovery_class::text,
-    statement_timestamp(),
-    statement_timestamp() + (@budget_ms::bigint || ' ms')::interval,
-    @started_at::timestamptz
-FROM (
+WITH fence AS (
     SELECT id
     FROM chats
     WHERE id = @chat_id::uuid
@@ -22,12 +8,52 @@ FROM (
       AND runner_id = @runner_id::uuid
       AND history_version = @history_version::bigint
     FOR SHARE
-) AS fence
-ON CONFLICT (id) DO NOTHING
-RETURNING
+),
+inserted AS (
+    INSERT INTO chat_tool_calls (
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at
+    )
+    SELECT
+        @id::uuid,
+        fence.id,
+        @message_id::bigint,
+        @tool_name::text,
+        'dispatched'::chat_tool_call_status,
+        @recovery_class::text,
+        statement_timestamp(),
+        statement_timestamp() + (@budget_ms::bigint || ' ms')::interval,
+        @started_at::timestamptz
+    FROM fence
+    ON CONFLICT (id) DO NOTHING
+    RETURNING
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+        true AS inserted
+),
+existing AS (
+    SELECT
+        ctc.id, ctc.chat_id, ctc.message_id, ctc.tool_name, ctc.status, ctc.recovery_class,
+        ctc.dispatched_at, ctc.deadline_at, ctc.started_at, ctc.completed_at, ctc.state, ctc.result, ctc.updated_at,
+        false AS inserted
+    FROM chat_tool_calls ctc
+    INNER JOIN fence ON ctc.chat_id = fence.id
+    WHERE ctc.id = @id::uuid
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+)
+SELECT
     id, chat_id, message_id, tool_name, status, recovery_class,
     dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
-    statement_timestamp()::timestamptz AS db_now;
+    inserted,
+    statement_timestamp()::timestamptz AS db_now
+FROM inserted
+UNION ALL
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    inserted,
+    statement_timestamp()::timestamptz AS db_now
+FROM existing;
 
 -- name: GetChatToolCallByID :one
 SELECT
@@ -67,15 +93,22 @@ WHERE chat_id = @chat_id::uuid
   AND status IN ('dispatched', 'completed', 'expired');
 
 -- name: ClaimCompletedChatToolCallsByMessage :many
-WITH claimed AS (
+WITH locked AS (
     SELECT
         id, chat_id, message_id, tool_name, status, recovery_class,
         dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
     FROM chat_tool_calls
     WHERE chat_id = @chat_id::uuid
       AND message_id = @message_id::bigint
-      AND status IN ('completed', 'expired')
+      AND status IN ('dispatched', 'completed', 'expired')
     FOR UPDATE
+),
+claimed AS (
+    SELECT
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
+    FROM locked
+    WHERE status IN ('completed', 'expired')
 ),
 updated AS (
     UPDATE chat_tool_calls
@@ -113,7 +146,9 @@ SET
     result = NULL,
     state = NULL,
     updated_at = statement_timestamp()
-WHERE chat_tool_calls.status = 'dispatched';
+WHERE chat_tool_calls.status = 'dispatched'
+  AND chat_tool_calls.chat_id = @chat_id::uuid
+  AND chat_tool_calls.message_id = @message_id::bigint;
 
 -- name: CancelChatToolCallsForChatAfterMessage :exec
 UPDATE chat_tool_calls

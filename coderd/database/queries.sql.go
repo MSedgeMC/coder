@@ -16629,15 +16629,22 @@ func (q *sqlQuerier) CancelChatToolCallsForChatAfterMessage(ctx context.Context,
 }
 
 const claimCompletedChatToolCallsByMessage = `-- name: ClaimCompletedChatToolCallsByMessage :many
-WITH claimed AS (
+WITH locked AS (
     SELECT
         id, chat_id, message_id, tool_name, status, recovery_class,
         dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
     FROM chat_tool_calls
     WHERE chat_id = $1::uuid
       AND message_id = $2::bigint
-      AND status IN ('completed', 'expired')
+      AND status IN ('dispatched', 'completed', 'expired')
     FOR UPDATE
+),
+claimed AS (
+    SELECT
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
+    FROM locked
+    WHERE status IN ('completed', 'expired')
 ),
 updated AS (
     UPDATE chat_tool_calls
@@ -16794,47 +16801,73 @@ func (q *sqlQuerier) DeleteOldTerminalChatToolCalls(ctx context.Context, arg Del
 }
 
 const dispatchChatToolCall = `-- name: DispatchChatToolCall :one
-INSERT INTO chat_tool_calls (
-    id, chat_id, message_id, tool_name, status, recovery_class,
-    dispatched_at, deadline_at, started_at
-)
-SELECT
-    $1::uuid,
-    fence.id,
-    $2::bigint,
-    $3::text,
-    'dispatched'::chat_tool_call_status,
-    $4::text,
-    statement_timestamp(),
-    statement_timestamp() + ($5::bigint || ' ms')::interval,
-    $6::timestamptz
-FROM (
+WITH fence AS (
     SELECT id
     FROM chats
-    WHERE id = $7::uuid
+    WHERE id = $1::uuid
       AND status = 'running'
       AND NOT archived
-      AND runner_id = $8::uuid
-      AND history_version = $9::bigint
+      AND runner_id = $2::uuid
+      AND history_version = $3::bigint
     FOR SHARE
-) AS fence
-ON CONFLICT (id) DO NOTHING
-RETURNING
+),
+inserted AS (
+    INSERT INTO chat_tool_calls (
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at
+    )
+    SELECT
+        $4::uuid,
+        fence.id,
+        $5::bigint,
+        $6::text,
+        'dispatched'::chat_tool_call_status,
+        $7::text,
+        statement_timestamp(),
+        statement_timestamp() + ($8::bigint || ' ms')::interval,
+        $9::timestamptz
+    FROM fence
+    ON CONFLICT (id) DO NOTHING
+    RETURNING
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+        true AS inserted
+),
+existing AS (
+    SELECT
+        ctc.id, ctc.chat_id, ctc.message_id, ctc.tool_name, ctc.status, ctc.recovery_class,
+        ctc.dispatched_at, ctc.deadline_at, ctc.started_at, ctc.completed_at, ctc.state, ctc.result, ctc.updated_at,
+        false AS inserted
+    FROM chat_tool_calls ctc
+    INNER JOIN fence ON ctc.chat_id = fence.id
+    WHERE ctc.id = $4::uuid
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+)
+SELECT
     id, chat_id, message_id, tool_name, status, recovery_class,
     dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    inserted,
     statement_timestamp()::timestamptz AS db_now
+FROM inserted
+UNION ALL
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    inserted,
+    statement_timestamp()::timestamptz AS db_now
+FROM existing
 `
 
 type DispatchChatToolCallParams struct {
+	ChatID         uuid.UUID `db:"chat_id" json:"chat_id"`
+	RunnerID       uuid.UUID `db:"runner_id" json:"runner_id"`
+	HistoryVersion int64     `db:"history_version" json:"history_version"`
 	ID             uuid.UUID `db:"id" json:"id"`
 	MessageID      int64     `db:"message_id" json:"message_id"`
 	ToolName       string    `db:"tool_name" json:"tool_name"`
 	RecoveryClass  string    `db:"recovery_class" json:"recovery_class"`
 	BudgetMs       int64     `db:"budget_ms" json:"budget_ms"`
 	StartedAt      time.Time `db:"started_at" json:"started_at"`
-	ChatID         uuid.UUID `db:"chat_id" json:"chat_id"`
-	RunnerID       uuid.UUID `db:"runner_id" json:"runner_id"`
-	HistoryVersion int64     `db:"history_version" json:"history_version"`
 }
 
 type DispatchChatToolCallRow struct {
@@ -16851,20 +16884,21 @@ type DispatchChatToolCallRow struct {
 	State         pqtype.NullRawMessage `db:"state" json:"state"`
 	Result        pqtype.NullRawMessage `db:"result" json:"result"`
 	UpdatedAt     time.Time             `db:"updated_at" json:"updated_at"`
+	Inserted      bool                  `db:"inserted" json:"inserted"`
 	DbNow         time.Time             `db:"db_now" json:"db_now"`
 }
 
 func (q *sqlQuerier) DispatchChatToolCall(ctx context.Context, arg DispatchChatToolCallParams) (DispatchChatToolCallRow, error) {
 	row := q.db.QueryRowContext(ctx, dispatchChatToolCall,
+		arg.ChatID,
+		arg.RunnerID,
+		arg.HistoryVersion,
 		arg.ID,
 		arg.MessageID,
 		arg.ToolName,
 		arg.RecoveryClass,
 		arg.BudgetMs,
 		arg.StartedAt,
-		arg.ChatID,
-		arg.RunnerID,
-		arg.HistoryVersion,
 	)
 	var i DispatchChatToolCallRow
 	err := row.Scan(
@@ -16881,6 +16915,7 @@ func (q *sqlQuerier) DispatchChatToolCall(ctx context.Context, arg DispatchChatT
 		&i.State,
 		&i.Result,
 		&i.UpdatedAt,
+		&i.Inserted,
 		&i.DbNow,
 	)
 	return i, err
@@ -17007,6 +17042,8 @@ SET
     state = NULL,
     updated_at = statement_timestamp()
 WHERE chat_tool_calls.status = 'dispatched'
+  AND chat_tool_calls.chat_id = $2::uuid
+  AND chat_tool_calls.message_id = $3::bigint
 `
 
 type UpsertCanceledChatToolCallsParams struct {
