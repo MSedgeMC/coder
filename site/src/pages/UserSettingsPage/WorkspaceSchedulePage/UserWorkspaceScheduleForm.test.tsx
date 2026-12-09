@@ -1,6 +1,7 @@
 import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { UserDefaultWorkspaceSchedule } from "#/api/typesGenerated";
+import { MockWorkspace } from "#/testHelpers/entities";
 import { renderComponent } from "#/testHelpers/renderHelpers";
 import { getPreferredTimezone } from "#/utils/timeZones";
 import { UserWorkspaceScheduleForm } from "./UserWorkspaceScheduleForm";
@@ -20,6 +21,7 @@ const renderForm = (schedule: Partial<UserDefaultWorkspaceSchedule> = {}) => {
 	renderComponent(
 		<UserWorkspaceScheduleForm
 			schedule={{ autostart_schedule: "", ...schedule }}
+			workspaces={[MockWorkspace]}
 			now={new Date("2026-01-15T12:00:00Z")}
 			saveError={undefined}
 			onSave={onSave}

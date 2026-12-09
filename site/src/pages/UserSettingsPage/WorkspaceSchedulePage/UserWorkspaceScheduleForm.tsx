@@ -3,6 +3,7 @@ import { useId, useState } from "react";
 import type {
 	UpdateUserDefaultWorkspaceScheduleRequest,
 	UserDefaultWorkspaceSchedule,
+	Workspace,
 } from "#/api/typesGenerated";
 import { ErrorAlert } from "#/components/Alert/ErrorAlert";
 import { Checkbox } from "#/components/Checkbox/Checkbox";
@@ -33,6 +34,8 @@ type FormValues = WorkspaceScheduleFormValues & {
 
 type UserWorkspaceScheduleFormProps = {
 	schedule: UserDefaultWorkspaceSchedule;
+	/** The user's workspaces, or undefined until they load. */
+	workspaces: readonly Workspace[] | undefined;
 	/** The time whose UTC offset the timezone field shows. */
 	now: Date;
 	saveError: unknown;
@@ -44,7 +47,7 @@ const hasNoDays = (values: WorkspaceScheduleFormValues) =>
 
 export const UserWorkspaceScheduleForm: React.FC<
 	UserWorkspaceScheduleFormProps
-> = ({ schedule, now, saveError, onSave }) => {
+> = ({ schedule, workspaces, now, saveError, onSave }) => {
 	const applyId = useId();
 	// Seeded once, so the refetch after a save keeps edits made since.
 	const [values, setValues] = useState<FormValues>(() => ({
@@ -128,30 +131,33 @@ export const UserWorkspaceScheduleForm: React.FC<
 				</div>
 			</ScheduleSection>
 
-			<ScheduleSection title="Scope">
-				<div className="flex items-start gap-2">
-					<Checkbox
-						id={applyId}
-						aria-describedby={`${applyId}-help`}
-						checked={values.applyToExisting}
-						onCheckedChange={(checked) =>
-							edit({ applyToExisting: checked === true })
-						}
-					/>
-					<div className="flex flex-col">
-						<Label htmlFor={applyId} className="leading-6">
-							Apply to my existing workspaces
-						</Label>
-						<p
-							id={`${applyId}-help`}
-							className="m-0 text-sm text-content-secondary"
-						>
-							Existing workspaces switch to this schedule the next time they
-							restart.
-						</p>
+			{/* A saved scope option stays visible even if the list fails. */}
+			{(values.applyToExisting || Boolean(workspaces?.length)) && (
+				<ScheduleSection title="Scope">
+					<div className="flex items-start gap-2">
+						<Checkbox
+							id={applyId}
+							aria-describedby={`${applyId}-help`}
+							checked={values.applyToExisting}
+							onCheckedChange={(checked) =>
+								edit({ applyToExisting: checked === true })
+							}
+						/>
+						<div className="flex flex-col">
+							<Label htmlFor={applyId} className="leading-6">
+								Apply to my existing workspaces
+							</Label>
+							<p
+								id={`${applyId}-help`}
+								className="m-0 text-sm text-content-secondary"
+							>
+								Existing workspaces switch to this schedule the next time they
+								restart.
+							</p>
+						</div>
 					</div>
-				</div>
-			</ScheduleSection>
+				</ScheduleSection>
+			)}
 		</div>
 	);
 };
