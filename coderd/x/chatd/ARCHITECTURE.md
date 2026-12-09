@@ -1181,7 +1181,14 @@ When receiving streaming message parts from the LLM API, the generation goroutin
 
 Since the runner doesn't wait for goroutines to finish when it cancels them, and spawns new goroutines to perform new work immediately, the runner does not guarantee that any interrupted tool calls are fully stopped before continuing. Tool call interrupts are best-effort.
 
-Tool calls have at least once semantics: if the goroutine executes a tool call, and the replica crashes before the result is persisted, another replica will execute the tool call again later. Exception: the workspace agent runs `execute`, `edit_files`, and `write_file` calls once, unless it restarts. Future work may include adding a mechanism to ensure at most once semantics.
+Local tool calls are journaled in `chat_tool_calls`, keyed by the deterministic `chattool.ToolCallID(chatID, messageID, providerCallID)` UUIDv5. Each row moves from `dispatched` to `completed` or `expired` (when its durable `deadline_at` passes), and then to `committed` (when `CommitStep` or a close-out transition projects its result into `chat_messages`) or `canceled` (when an interrupt or history reset tombstones an unfinished call). Each call carries one of four recovery classes:
+
+- `wait` (`wait_agent`, `acp_wait_agent`, `process_output`): re-runs on retry with the remaining declared timeout derived from `deadline_at`; once past `deadline_at`, resolves to a timed-out wait response.
+- `agent_deduped` (`execute`, `write_file`, `edit_files`, `process_signal`, `acp_spawn_agent`, `acp_message_agent`, `acp_interrupt_agent`, `computer`, and workspace MCP tools): re-runs on retry using the same deterministic tool-call ID so the workspace agent deduplicates in-flight/completed work; `execute` receives `WallDurationMs` from `dispatched_at` so its total wall clock stays bounded.
+- `replayable` (read-only built-ins, workspace lifecycle operations, `advisor`, and read-only MCP tools): re-runs on retry while remaining budget is positive.
+- `at_most_once` (subagent mutation tools, `attach_file`, `propose_plan`, memory write tools, and non-read-only external/inline MCP tools): never automatically re-executed once `dispatched`; if a runner resumes a `dispatched` row (even if the tool/MCP server is no longer registered), it expires the row with an explicit indeterminate error telling the model to verify current state before retrying.
+
+Each call derives a durable per-call budget (`deadline_at = dispatched_at + budget`) from the tool's declared timeout plus headroom (or a tool-specific default), evaluated against Postgres `statement_timestamp()`. Already `completed`/`expired` rows replay directly from the journal without re-running the tool. Terminal rows (`committed`, `canceled`) are kept for 24 hours as tombstones against late completions and purged in bounded batches by `dbpurge`.
 
 If a turn starts with a user message and there are deleted assistant messages between it and the previous user message, the goroutine sends the workspace agent a cancel request for each unresolved `execute`, `edit_files`, and `write_file` call in the last deleted assistant message. A failed request does not fail the turn.
 
@@ -1339,8 +1346,10 @@ The goroutine does the following in order:
 1. It fetches the generation attempt number from the database.
 2. It closes the episode corresponding to its history version and generation attempt by calling the `CloseEpisode` method on the [Message part buffer](#message-part-buffer).
 3. It reads the buffered parts for that episode by calling the `GetParts` method on the message part buffer.
-4. It sends a cancel request to the workspace agent for each unresolved `execute`, `edit_files`, and `write_file` call, and waits up to 30 seconds for the responses.
-5. It applies the `FinishInterruption(partial?)` transition on the core state machine. If there are no buffered parts for that episode, or the episode is not found, it passes `nil` as the `partial` argument.
+4. It skips agent cancellation for calls already `completed` or `expired` in `chat_tool_calls`, and sends a cancel request to the workspace agent for each remaining unresolved `execute`, `edit_files`, and `write_file` call, waiting up to 30 seconds for the responses.
+5. It claims completed/expired `chat_tool_calls` receipts for the pending assistant message, tombstones unfinished calls as `canceled` (emitting an in-progress warning for `dispatched` `at_most_once` calls), projects the ordered tool results (including promoted attachments and tool-batch billing), and applies the `FinishInterruption(partial?)` transition on the core state machine. If there are no buffered parts for that episode, or the episode is not found, it passes `nil` as the `partial` argument.
+
+Unowned interrupts, `SendMessage`, `EditMessage`, and queue promotion close any unresolved tool calls on the last active assistant message through the same `chatstate.ClosePendingToolCalls` path (claiming completed receipts, tombstoning unfinished calls, and billing only completed receipts without billing dead-runner `dispatched` windows). `EditMessage` and `ClearContext` also cancel any open `chat_tool_calls` rows on deleted or cleared history.
 
 #### Dynamic tools timeout goroutine
 

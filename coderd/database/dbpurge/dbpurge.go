@@ -55,6 +55,7 @@ const (
 	// late completions and for debugging, then purged in bounded batches.
 	chatToolCallTerminalRetention = 24 * time.Hour
 	chatToolCallsBatchSize        = 5000
+	chatToolCallsMaxBatches       = 20
 	// Chat search tsvector backfill is capped at 5 batches of 10k
 	// rows per tick. Benchmarks on a dogfood-class machine (EPYC 9454P)
 	// with containerized Postgres were measured to take ~800ms per batch.
@@ -76,6 +77,15 @@ func WithChatSearchBackfillLimits(batchSize int32, maxBatches int) Option {
 	return func(i *instance) {
 		i.chatSearchBackfillBatchSize = batchSize
 		i.chatSearchBackfillMaxBatches = maxBatches
+	}
+}
+
+// WithChatToolCallsPurgeLimits overrides terminal chat_tool_calls batch size
+// and per-tick batch cap. For tests.
+func WithChatToolCallsPurgeLimits(batchSize int32, maxBatches int) Option {
+	return func(i *instance) {
+		i.chatToolCallsBatchSize = batchSize
+		i.chatToolCallsMaxBatches = maxBatches
 	}
 }
 
@@ -124,6 +134,8 @@ func New(ctx context.Context, logger slog.Logger, db database.Store, vals *coder
 		chatSearchRowsBackfilled:     chatSearchRowsBackfilled,
 		chatSearchBackfillBatchSize:  chatSearchBackfillBatchSize,
 		chatSearchBackfillMaxBatches: chatSearchBackfillMaxBatches,
+		chatToolCallsBatchSize:       chatToolCallsBatchSize,
+		chatToolCallsMaxBatches:      chatToolCallsMaxBatches,
 	}
 	for _, opt := range opts {
 		opt(inst)
@@ -344,12 +356,19 @@ func (i *instance) purgeTick(ctx context.Context, db database.Store, start time.
 		}
 
 		deleteOldChatToolCallsBefore := start.Add(-chatToolCallTerminalRetention)
-		purgedChatToolCalls, err := tx.DeleteOldTerminalChatToolCalls(ctx, database.DeleteOldTerminalChatToolCallsParams{
-			BeforeTime: deleteOldChatToolCallsBefore,
-			LimitCount: chatToolCallsBatchSize,
-		})
-		if err != nil {
-			return xerrors.Errorf("failed to delete old terminal chat tool calls: %w", err)
+		var purgedChatToolCalls int64
+		for range i.chatToolCallsMaxBatches {
+			n, err := tx.DeleteOldTerminalChatToolCalls(ctx, database.DeleteOldTerminalChatToolCallsParams{
+				BeforeTime: deleteOldChatToolCallsBefore,
+				LimitCount: i.chatToolCallsBatchSize,
+			})
+			if err != nil {
+				return xerrors.Errorf("failed to delete old terminal chat tool calls: %w", err)
+			}
+			purgedChatToolCalls += n
+			if n < int64(i.chatToolCallsBatchSize) {
+				break
+			}
 		}
 
 		// Backfill search_tsv tsvector on chat_messages in batches. Doing this here because it's
@@ -465,6 +484,8 @@ type instance struct {
 	chatSearchBackfillBatchSize  int32
 	chatSearchBackfillMaxBatches int
 	chatSearchStaleDrained       bool
+	chatToolCallsBatchSize       int32
+	chatToolCallsMaxBatches      int
 }
 
 func (i *instance) Close() error {

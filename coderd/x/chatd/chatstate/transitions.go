@@ -855,6 +855,10 @@ func (tx *Tx) EditMessage(input EditMessageInput) (EditMessageResult, error) {
 	}); err != nil {
 		return EditMessageResult{}, xerrors.Errorf("soft-delete suffix: %w", err)
 	}
+	// Cancel any open journal rows attached to the deleted suffix. No
+	// tool-batch-usage row is emitted for canceled unprojected receipts here
+	// because the deleted suffix removes their anchoring assistant step and
+	// inserting an orphan role='tool' row would break prompt conversion.
 	if err := tx.store.CancelChatToolCallsForChatAfterMessage(tx.ctx, database.CancelChatToolCallsForChatAfterMessageParams{
 		ChatID:       tx.chatID,
 		MinMessageID: target.ID,
@@ -1002,6 +1006,10 @@ func (tx *Tx) ClearContext(input ClearContextInput) (ClearContextResult, error) 
 			"ClearContext requires boundary messages",
 		)
 	}
+	// Cancel any remaining open journal rows before inserting the clear
+	// boundary. Unprojected receipts are not billed here because no
+	// assistant step remains in active history to anchor a tool-batch-usage
+	// row and we avoid inserting orphan role='tool' rows.
 	if err := tx.store.CancelChatToolCallsForChatAfterMessage(tx.ctx, database.CancelChatToolCallsForChatAfterMessageParams{
 		ChatID:       tx.chatID,
 		MinMessageID: 0,

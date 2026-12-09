@@ -497,18 +497,20 @@ func (p *Server) subagentTools(
 				if args.TimeoutSeconds != nil && *args.TimeoutSeconds > 0 {
 					timeout = clampSecondsToDuration(*args.TimeoutSeconds)
 				}
+				immediate := false
 				if budget, ok := chattool.ToolCallBudgetFromContext(ctx); ok && budget.HasRemainingDeclared {
 					if budget.RemainingDeclared < timeout {
 						timeout = budget.RemainingDeclared
 					}
+					if timeout <= 0 {
+						immediate = true
+					}
 				}
 				targetChatInfo := p.subagentTargetChatInfo(ctx, targetChatID, "wait")
-				var outcome subagentAwaitOutcome
-				if timeout <= 0 {
-					outcome, err = p.checkSubagentImmediate(ctx, currentChat(), targetChatID)
-				} else {
-					outcome, err = p.awaitSubagent(ctx, currentChat(), targetChatID, timeout)
-				}
+				outcome, err := p.awaitSubagentWithOptions(ctx, currentChat(), targetChatID, subagentAwaitOptions{
+					timeout:   timeout,
+					immediate: immediate,
+				})
 				if statusErr, ok := errors.AsType[*subagentStatusError](err); ok {
 					return toolJSONResponse(subagentAwaitStatusErrorResult(statusErr)), nil
 				}

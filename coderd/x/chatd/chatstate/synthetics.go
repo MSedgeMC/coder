@@ -20,6 +20,215 @@ import (
 	"github.com/coder/coder/v2/codersdk"
 )
 
+// ClosePendingToolCallsInput configures [ClosePendingToolCalls].
+type ClosePendingToolCallsInput struct {
+	Chat      database.Chat
+	MessageID int64
+	Calls     []fantasy.ToolCallContent
+	// Reason is the fallback error text for unresolved calls that have no
+	// completed journal receipt, no agent-cancel response, and are not an
+	// already-dispatched at_most_once call.
+	Reason string
+	// ClosedAt is the timestamp stamped on canceled tombstones, fallback
+	// result CreatedAt fields, and open-call billing windows. Defaults to
+	// time.Now().UTC() when zero.
+	ClosedAt time.Time
+	// AgentCanceled optionally maps provider tool-call ID to an authoritative
+	// cancel response returned by the workspace agent (used on owned Stop).
+	AgentCanceled map[string]fantasy.ToolResponse
+	// FallbackIntervals optionally provides in-memory execution timings by
+	// call index when a call has no journal row (used on owned Stop).
+	FallbackIntervals map[int]chatprompt.BilledInterval
+	// TruncateText optionally caps fallback/agent-canceled text content to the
+	// model context byte budget (used on owned Stop).
+	TruncateText func(string) string
+	// BillDispatched controls whether open 'dispatched' journal rows (and
+	// FallbackIntervals) are billed up to ClosedAt. True on owned Stop where a
+	// live runner was executing up to ClosedAt; false on unowned paths where no
+	// live runner is running so dead-runner time is never billed.
+	BillDispatched bool
+}
+
+// ClosePendingToolCalls claims any completed/expired journal receipts for
+// input.Calls, tombstones open calls as 'canceled', projects the ordered
+// chat_messages rows (including promoted attachments and dual user/model
+// visibility), and appends a single model-only tool-batch-usage row when
+// billable runtime is non-zero.
+func ClosePendingToolCalls(
+	ctx context.Context,
+	store database.Store,
+	logger slog.Logger,
+	input ClosePendingToolCallsInput,
+) ([]Message, error) {
+	if len(input.Calls) == 0 {
+		return nil, nil
+	}
+
+	closedAt := input.ClosedAt
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
+
+	toolCallIDs := chattool.ToolCallIDs(input.Chat.ID, input.MessageID, input.Calls)
+	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
+	journalByID := make(map[uuid.UUID]database.ChatToolCall)
+	if input.MessageID > 0 {
+		// ClaimCompletedChatToolCallsByMessage locks all open rows (dispatched,
+		// completed, expired) FOR UPDATE under the chat lock first, serializing
+		// strictly against any concurrent CompleteChatToolCall.
+		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
+			ChatID:    input.Chat.ID,
+			MessageID: input.MessageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("claim completed chat tool calls: %w", err)
+		}
+		for _, row := range claimedRows {
+			claimedByID[row.ID] = row
+		}
+		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
+			ChatID:    input.Chat.ID,
+			MessageID: input.MessageID,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("load chat tool calls: %w", err)
+		}
+		for _, row := range allRows {
+			journalByID[row.ID] = row
+		}
+	}
+
+	projectedInputs := make([]chatprompt.ProjectedToolResultInput, 0, len(input.Calls))
+	var (
+		tombstoneIDs   []uuid.UUID
+		tombstoneNames []string
+		billedWindows  []chatprompt.BilledInterval
+	)
+	for i, call := range input.Calls {
+		callID, hasID := toolCallIDs[call.ToolCallID]
+		if claimed, ok := claimedByID[callID]; hasID && ok {
+			completedAt := closedAt
+			if claimed.CompletedAt.Valid && !claimed.CompletedAt.Time.IsZero() {
+				completedAt = claimed.CompletedAt.Time
+			}
+			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
+				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
+			))
+			if iv, billed := chatprompt.BilledIntervalForJournalRow(
+				call.ToolName,
+				claimed.StartedAt,
+				claimed.CompletedAt,
+				claimed.DispatchedAt,
+				claimed.DeadlineAt,
+				closedAt,
+			); billed {
+				billedWindows = append(billedWindows, iv)
+			}
+			continue
+		}
+
+		if hasID {
+			tombstoneIDs = append(tombstoneIDs, callID)
+			tombstoneNames = append(tombstoneNames, call.ToolName)
+		}
+
+		row, hasRow := journalByID[callID]
+		resp, hasCancelResp := input.AgentCanceled[call.ToolCallID]
+		if !hasCancelResp {
+			if hasID && hasRow &&
+				row.Status == database.ChatToolCallStatusDispatched &&
+				row.RecoveryClass == chatprompt.ToolCallRecoveryClassAtMostOnce {
+				resp = fantasy.NewTextErrorResponse(chatprompt.InterruptedAtMostOnceToolMessage)
+			} else {
+				resp = fantasy.NewTextErrorResponse(input.Reason)
+			}
+		}
+		if input.TruncateText != nil {
+			resp.Content = input.TruncateText(resp.Content)
+		}
+		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
+			Content:   chatprompt.ToolResultContentFromResponse(call.ToolCallID, call.ToolName, resp, nil),
+			CreatedAt: closedAt,
+		})
+
+		if !input.BillDispatched {
+			continue
+		}
+		if hasID && hasRow && !row.StartedAt.IsZero() {
+			if iv, billed := chatprompt.BilledIntervalForJournalRow(
+				call.ToolName,
+				row.StartedAt,
+				row.CompletedAt,
+				row.DispatchedAt,
+				row.DeadlineAt,
+				closedAt,
+			); billed {
+				billedWindows = append(billedWindows, iv)
+			}
+			continue
+		}
+		if chatprompt.UnbilledSubagentToolNames[call.ToolName] {
+			continue
+		}
+		if iv, ok := input.FallbackIntervals[i]; ok && !iv.Start.IsZero() {
+			end := iv.End
+			if end.IsZero() {
+				end = closedAt
+			}
+			if !end.Before(iv.Start) {
+				billedWindows = append(billedWindows, chatprompt.BilledInterval{Start: iv.Start, End: end})
+			}
+		}
+	}
+
+	if input.MessageID > 0 && len(tombstoneIDs) > 0 {
+		if err := store.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
+			IDs:        tombstoneIDs,
+			ChatID:     input.Chat.ID,
+			MessageID:  input.MessageID,
+			ToolNames:  tombstoneNames,
+			CanceledAt: closedAt,
+		}); err != nil {
+			return nil, xerrors.Errorf("upsert canceled chat tool calls: %w", err)
+		}
+	}
+
+	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
+	if err != nil {
+		return nil, err
+	}
+	modelConfigID := uuid.NullUUID{
+		UUID:  input.Chat.LastModelConfigID,
+		Valid: input.Chat.LastModelConfigID != uuid.Nil,
+	}
+	out := make([]Message, 0, len(projected)+1)
+	for _, pm := range projected {
+		out = append(out, Message{
+			Role:           pm.Role,
+			Content:        pm.Content,
+			Visibility:     pm.Visibility,
+			ContentVersion: chatprompt.CurrentContentVersion,
+			ModelConfigID:  modelConfigID,
+		})
+	}
+	if content, runtimeMs, ok, err := chatprompt.ToolBatchUsageMessage(
+		chatprompt.BilledIntervalsDuration(billedWindows),
+		len(billedWindows),
+	); err != nil {
+		return nil, err
+	} else if ok {
+		out = append(out, Message{
+			Role:           database.ChatMessageRoleTool,
+			Content:        content,
+			Visibility:     database.ChatMessageVisibilityModel,
+			ContentVersion: chatprompt.CurrentContentVersion,
+			ModelConfigID:  modelConfigID,
+			RuntimeMs:      sql.NullInt64{Int64: runtimeMs, Valid: true},
+		})
+	}
+	return out, nil
+}
+
 // synthesizePendingToolCancellations builds [Message] inserts that satisfy
 // every outstanding tool call on the chat's last assistant message.
 //
@@ -74,129 +283,14 @@ func synthesizePendingToolCancellations(
 			ToolName:   call.ToolName,
 		}
 	}
-	toolCallIDs := chattool.ToolCallIDs(chat.ID, messageID, fantasyCalls)
-
-	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
-	journalByID := make(map[uuid.UUID]database.ChatToolCall)
-	if messageID > 0 {
-		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
-			ChatID:    chat.ID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			return nil, xerrors.Errorf("claim completed chat tool calls: %w", err)
-		}
-		for _, row := range claimedRows {
-			claimedByID[row.ID] = row
-		}
-		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
-			ChatID:    chat.ID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			return nil, xerrors.Errorf("load chat tool calls: %w", err)
-		}
-		for _, row := range allRows {
-			journalByID[row.ID] = row
-		}
-	}
-
-	closedAt := time.Now().UTC()
-	projectedInputs := make([]chatprompt.ProjectedToolResultInput, 0, len(calls))
-	var (
-		tombstoneIDs   []uuid.UUID
-		tombstoneNames []string
-		billedWindows  []chatprompt.BilledInterval
-	)
-	for _, call := range calls {
-		callID, hasID := toolCallIDs[call.ToolCallID]
-		if claimed, ok := claimedByID[callID]; hasID && ok {
-			var completedAt time.Time
-			if claimed.CompletedAt.Valid {
-				completedAt = claimed.CompletedAt.Time
-			}
-			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
-				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
-			))
-			if iv, billed := chatprompt.BilledIntervalForJournalRow(
-				call.ToolName,
-				claimed.StartedAt,
-				claimed.CompletedAt,
-				claimed.DispatchedAt,
-				claimed.DeadlineAt,
-				closedAt,
-			); billed {
-				billedWindows = append(billedWindows, iv)
-			}
-			continue
-		}
-		if hasID {
-			tombstoneIDs = append(tombstoneIDs, callID)
-			tombstoneNames = append(tombstoneNames, call.ToolName)
-			if row, ok := journalByID[callID]; ok {
-				if iv, billed := chatprompt.BilledIntervalForJournalRow(
-					call.ToolName,
-					row.StartedAt,
-					row.CompletedAt,
-					row.DispatchedAt,
-					row.DeadlineAt,
-					closedAt,
-				); billed {
-					billedWindows = append(billedWindows, iv)
-				}
-			}
-		}
-		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
-			Content: fantasy.ToolResultContent{
-				ToolCallID: call.ToolCallID,
-				ToolName:   call.ToolName,
-				Result:     fantasy.ToolResultOutputContentError{Error: xerrors.New(reason)},
-			},
-		})
-	}
-
-	if messageID > 0 && len(tombstoneIDs) > 0 {
-		if err := store.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
-			IDs:        tombstoneIDs,
-			ChatID:     chat.ID,
-			MessageID:  messageID,
-			ToolNames:  tombstoneNames,
-			CanceledAt: closedAt,
-		}); err != nil {
-			return nil, xerrors.Errorf("upsert canceled chat tool calls: %w", err)
-		}
-	}
-
-	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Message, 0, len(projected)+1)
-	for _, pm := range projected {
-		out = append(out, Message{
-			Role:           pm.Role,
-			Content:        pm.Content,
-			Visibility:     pm.Visibility,
-			ContentVersion: chatprompt.CurrentContentVersion,
-			ModelConfigID:  uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: true},
-		})
-	}
-	if content, runtimeMs, ok, err := chatprompt.ToolBatchUsageMessage(
-		chatprompt.BilledIntervalsDuration(billedWindows),
-		len(billedWindows),
-	); err != nil {
-		return nil, err
-	} else if ok {
-		out = append(out, Message{
-			Role:           database.ChatMessageRoleTool,
-			Content:        content,
-			Visibility:     database.ChatMessageVisibilityModel,
-			ContentVersion: chatprompt.CurrentContentVersion,
-			ModelConfigID:  uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: chat.LastModelConfigID != uuid.Nil},
-			RuntimeMs:      sql.NullInt64{Int64: runtimeMs, Valid: true},
-		})
-	}
-	return out, nil
+	return ClosePendingToolCalls(ctx, store, logger, ClosePendingToolCallsInput{
+		Chat:           chat,
+		MessageID:      messageID,
+		Calls:          fantasyCalls,
+		Reason:         reason,
+		ClosedAt:       time.Now().UTC(),
+		BillDispatched: false,
+	})
 }
 
 // pendingDynamicToolCallIDs returns the dynamic tool-call IDs on the

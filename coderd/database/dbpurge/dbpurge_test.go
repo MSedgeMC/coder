@@ -3478,3 +3478,58 @@ func TestPurgeChatToolCalls(t *testing.T) {
 	})
 	require.Equal(t, 2, purged)
 }
+
+//nolint:paralleltest // It uses LockIDDBPurge.
+func TestPurgeChatToolCallsBatchesAndCap(t *testing.T) {
+	ctx := testutil.Context(t, testutil.WaitLong)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := quartz.NewMock(t)
+	clk.Set(now).MustWait(ctx)
+
+	db, _, rawDB := dbtestutil.NewDBWithSQLDB(t, dbtestutil.WithDumpOnFailure())
+	logger := slogtest.Make(t, &slogtest.Options{IgnoreErrors: true})
+	user := dbgen.User(t, db, database.User{})
+	org := dbgen.Organization(t, db, database.Organization{})
+	_ = dbgen.ChatProvider(t, db, database.ChatProvider{
+		Provider:    "openai",
+		DisplayName: "OpenAI",
+	})
+	modelConfig := dbgen.ChatModelConfig(t, db, database.ChatModelConfig{
+		Model:          "test-model",
+		ContextLimit:   8192,
+		OrganizationID: org.ID,
+	})
+	chat := dbgen.Chat(t, db, database.Chat{
+		OrganizationID:    org.ID,
+		OwnerID:           user.ID,
+		LastModelConfigID: modelConfig.ID,
+	})
+
+	oldTime := now.Add(-25 * time.Hour)
+	for range 5 {
+		_, err := rawDB.ExecContext(ctx, `
+			INSERT INTO chat_tool_calls (
+				id, chat_id, message_id, tool_name, status, recovery_class,
+				dispatched_at, deadline_at, started_at, updated_at
+			) VALUES ($1, $2, 1, 'execute', 'committed', 'agent_deduped', $3, $3, $3, $3)
+		`, uuid.New(), chat.ID, oldTime)
+		require.NoError(t, err)
+	}
+
+	// Cap at 2 batches of 2 rows = 4 purged in one tick, leaving 1 row.
+	reg := prometheus.NewRegistry()
+	done := awaitDoTick(ctx, t, clk)
+	closer := dbpurge.New(ctx, logger, db, &codersdk.DeploymentValues{}, reg,
+		dbpurge.WithClock(clk),
+		dbpurge.WithChatToolCallsPurgeLimits(2, 2),
+	)
+	defer closer.Close()
+	testutil.TryReceive(ctx, t, done)
+
+	var remaining int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT count(*) FROM chat_tool_calls WHERE chat_id = $1`, chat.ID).Scan(&remaining))
+	require.Equal(t, 1, remaining, "per-tick cap must stop after 2 batches of 2")
+	require.Equal(t, 4, promhelp.CounterValue(t, reg, "coderd_dbpurge_records_purged_total", prometheus.Labels{
+		"record_type": "chat_tool_calls",
+	}))
+}

@@ -1624,6 +1624,7 @@ func (b *toolBatch) runOneWithJournal(
 	}
 
 	journalActive := false
+	persistIfCanceled := false
 	runCtx := taskCtx
 	if b.opts.Journal != nil && tc.ToolName != chattool.FindToolsName {
 		beginRes, beginErr := b.opts.Journal.Begin(taskCtx, tc, tool, startedAt)
@@ -1647,6 +1648,7 @@ func (b *toolBatch) runOneWithJournal(
 			return outcome, nil
 		case JournalActionRun:
 			journalActive = true
+			persistIfCanceled = beginRes.PersistIfCanceled
 			if !beginRes.StartedAt.IsZero() {
 				outcome.startedAt = beginRes.StartedAt
 			}
@@ -1689,11 +1691,28 @@ func (b *toolBatch) runOneWithJournal(
 		Input: tc.Input,
 	})
 
-	// Outer task or batch context canceled: leave the journal row in
-	// 'dispatched' so its original deadline_at is preserved on retry, and set
-	// fatalErr to skip completion metrics, billing, observers, serial calls,
-	// and SSE publishing.
+	// Outer task or batch context canceled: normally leave the journal row in
+	// 'dispatched' so its original deadline_at is preserved on retry and
+	// canceled/degraded responses from tools that swallow ctx.Err() are never
+	// cached as completions. For at_most_once tools (PersistIfCanceled), a
+	// non-error return proves the side effect completed before cancellation,
+	// so persist the receipt on a detached context before aborting the batch.
 	if journalActive && taskCtx.Err() != nil {
+		if persistIfCanceled && err == nil && !resp.IsError {
+			normalizedResp := b.normalizeToolResponse(runCtx, tc, resp, &result)
+			if _, persistErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
+				Call:             tc,
+				Response:         normalizedResp,
+				ProviderMetadata: chatprompt.MarshalProviderMetadata(result.ProviderMetadata),
+				CompletedAt:      clockNow(b.opts.Clock),
+			}); persistErr != nil {
+				b.opts.Logger.Warn(context.WithoutCancel(taskCtx), "failed to persist completed at_most_once tool call during cancel",
+					slog.F("tool_name", tc.ToolName),
+					slog.F("tool_call_id", tc.ToolCallID),
+					slog.Error(persistErr),
+				)
+			}
+		}
 		if err != nil {
 			result.Result = fantasy.ToolResultOutputContentError{Error: err}
 			result.ClientMetadata = resp.Metadata
@@ -1704,7 +1723,11 @@ func (b *toolBatch) runOneWithJournal(
 	}
 
 	// Per-call budget expired while the outer task context is still alive.
-	if journalActive && errors.Is(context.Cause(runCtx), ErrToolBudgetExceeded) {
+	// If an at_most_once tool already produced a non-error response as the
+	// timer raced its return, fall through to persist the real success rather
+	// than discarding it for a synthetic expiry.
+	if journalActive && errors.Is(context.Cause(runCtx), ErrToolBudgetExceeded) &&
+		(!persistIfCanceled || err != nil || resp.IsError) {
 		completedAt := clockNow(b.opts.Clock)
 		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
 			Call:          tc,
@@ -1750,6 +1773,52 @@ func (b *toolBatch) runOneWithJournal(
 	}
 
 	// Normalize once before journaling and returning.
+	normalizedResp := b.normalizeToolResponse(runCtx, tc, resp, &result)
+
+	if journalActive {
+		completedAt := clockNow(b.opts.Clock)
+		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
+			Call:             tc,
+			Response:         normalizedResp,
+			ProviderMetadata: chatprompt.MarshalProviderMetadata(result.ProviderMetadata),
+			CompletedAt:      completedAt,
+		})
+		if completeErr != nil {
+			outcome.fatalErr = completeErr
+			return outcome, completeErr
+		}
+		if completeRes.FenceLost {
+			fenceErr := completeRes.FenceError
+			if fenceErr == nil {
+				fenceErr = xerrors.New("tool call journal fence lost")
+			}
+			outcome.fatalErr = fenceErr
+			return outcome, fenceErr
+		}
+		if completeRes.Replay {
+			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
+			outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
+			if !completeRes.CompletedAt.IsZero() {
+				outcome.completedAt = completeRes.CompletedAt
+			} else {
+				outcome.completedAt = completedAt
+			}
+			return outcome, nil
+		}
+		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
+		outcome.completedAt = completedAt
+	}
+
+	outcome.content = result
+	return outcome, nil
+}
+
+func (b *toolBatch) normalizeToolResponse(
+	runCtx context.Context,
+	tc fantasy.ToolCallContent,
+	resp fantasy.ToolResponse,
+	result *fantasy.ToolResultContent,
+) fantasy.ToolResponse {
 	normalizedResp := resp
 	content := resp.Content
 	if truncated, didTruncate := TruncateToolResultText(content, b.maxResultBytes); didTruncate {
@@ -1819,43 +1888,7 @@ func (b *toolBatch) runOneWithJournal(
 			}
 		}
 	}
-
-	if journalActive {
-		completedAt := clockNow(b.opts.Clock)
-		completeRes, completeErr := b.opts.Journal.Complete(taskCtx, JournalCompleteInput{
-			Call:             tc,
-			Response:         normalizedResp,
-			ProviderMetadata: chatprompt.MarshalProviderMetadata(result.ProviderMetadata),
-			CompletedAt:      completedAt,
-		})
-		if completeErr != nil {
-			outcome.fatalErr = completeErr
-			return outcome, completeErr
-		}
-		if completeRes.FenceLost {
-			fenceErr := completeRes.FenceError
-			if fenceErr == nil {
-				fenceErr = xerrors.New("tool call journal fence lost")
-			}
-			outcome.fatalErr = fenceErr
-			return outcome, fenceErr
-		}
-		if completeRes.Replay {
-			outcome.content = b.toolResultFromRecord(tc, completeRes.Record, completeRes.DecodeError)
-			outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
-			if !completeRes.CompletedAt.IsZero() {
-				outcome.completedAt = completeRes.CompletedAt
-			} else {
-				outcome.completedAt = completedAt
-			}
-			return outcome, nil
-		}
-		outcome.mcpServerConfigID = completeRes.Record.MCPServerConfigID
-		outcome.completedAt = completedAt
-	}
-
-	outcome.content = result
-	return outcome, nil
+	return normalizedResp
 }
 
 // normalizeToolMedia bounds persisted payloads and corrects image MIME types

@@ -866,158 +866,31 @@ func committedPendingLocalToolCancellationMessages(
 		return nil, nil
 	}
 
-	toolCallIDs := chattool.ToolCallIDs(chat.ID, messageID, localCalls)
-	journalByID := make(map[uuid.UUID]database.ChatToolCall)
-	claimedByID := make(map[uuid.UUID]database.ClaimCompletedChatToolCallsByMessageRow)
-	if messageID > 0 {
-		// ClaimCompletedChatToolCallsByMessage locks all open rows (dispatched,
-		// completed, expired) FOR UPDATE under the chat lock first, serializing
-		// strictly against any concurrent CompleteChatToolCall.
-		claimedRows, err := store.ClaimCompletedChatToolCallsByMessage(ctx, database.ClaimCompletedChatToolCallsByMessageParams{
-			ChatID:    chat.ID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			return nil, xerrors.Errorf("claim completed chat tool calls for interruption: %w", err)
-		}
-		for _, row := range claimedRows {
-			claimedByID[row.ID] = row
-		}
-		allRows, err := store.GetChatToolCallsByMessage(ctx, database.GetChatToolCallsByMessageParams{
-			ChatID:    chat.ID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			return nil, xerrors.Errorf("load chat tool calls for interruption: %w", err)
-		}
-		for _, row := range allRows {
-			journalByID[row.ID] = row
-		}
-	}
-
-	var (
-		projectedInputs = make([]chatprompt.ProjectedToolResultInput, 0, len(localCalls))
-		intervals       []chatloop.BilledInterval
-		tombstoneIDs    []uuid.UUID
-		tombstoneNames  []string
-	)
-	for i, call := range localCalls {
-		callID, hasID := toolCallIDs[call.ToolCallID]
-		if claimed, ok := claimedByID[callID]; hasID && ok {
-			completedAt := interruptedAt
-			if claimed.CompletedAt.Valid && !claimed.CompletedAt.Time.IsZero() {
-				completedAt = claimed.CompletedAt.Time
+	var fallbackIntervals map[int]chatprompt.BilledInterval
+	if len(toolCompletions) > 0 {
+		fallbackIntervals = make(map[int]chatprompt.BilledInterval, len(toolCompletions))
+		for idx, occurrence := range toolCompletions {
+			fallbackIntervals[idx] = chatprompt.BilledInterval{
+				Start: occurrence.StartedAt,
+				End:   occurrence.CompletedAt,
 			}
-			projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultFromJournalRow(
-				ctx, logger, call.ToolCallID, call.ToolName, claimed.Result, completedAt,
-			))
-			if iv, ok := chatprompt.BilledIntervalForJournalRow(
-				call.ToolName,
-				claimed.StartedAt,
-				claimed.CompletedAt,
-				claimed.DispatchedAt,
-				claimed.DeadlineAt,
-				interruptedAt,
-			); ok {
-				intervals = append(intervals, iv)
-			}
-			continue
-		}
-
-		if hasID {
-			tombstoneIDs = append(tombstoneIDs, callID)
-			tombstoneNames = append(tombstoneNames, call.ToolName)
-		}
-
-		resp, ok := canceled[call.ToolCallID]
-		if !ok {
-			resp = fantasy.NewTextErrorResponse(interruptedToolResultErrorMessage)
-		}
-		// Cap the result as chatloop caps tool results. The default budget
-		// fits an execute result, whose output the agent already caps.
-		text, _ := chatloop.TruncateToolResultText(resp.Content, chatloop.ToolResultByteBudget(0))
-		resp.Content = text
-		projectedInputs = append(projectedInputs, chatprompt.ProjectedToolResultInput{
-			Content:   chatprompt.ToolResultContentFromResponse(call.ToolCallID, call.ToolName, resp, nil),
-			CreatedAt: interruptedAt,
-		})
-
-		// Bill only started calls. Prefer durable journal timestamps (capped at
-		// budget deadline), falling back to in-memory episode timings.
-		if row, ok := journalByID[callID]; hasID && ok && !row.StartedAt.IsZero() {
-			if iv, billed := chatprompt.BilledIntervalForJournalRow(
-				call.ToolName,
-				row.StartedAt,
-				row.CompletedAt,
-				row.DispatchedAt,
-				row.DeadlineAt,
-				interruptedAt,
-			); billed {
-				intervals = append(intervals, iv)
-			}
-			continue
-		}
-		if unbilledSubagentToolNames[call.ToolName] {
-			continue
-		}
-		occurrence, ok := toolCompletions[i]
-		if !ok || occurrence.StartedAt.IsZero() {
-			continue
-		}
-		end := occurrence.CompletedAt
-		if end.IsZero() {
-			end = interruptedAt
-		}
-		intervals = append(intervals, chatloop.BilledInterval{Start: occurrence.StartedAt, End: end})
-	}
-
-	if messageID > 0 && len(tombstoneIDs) > 0 {
-		canceledAt := interruptedAt
-		if canceledAt.IsZero() {
-			canceledAt = time.Now().UTC()
-		}
-		if err := store.UpsertCanceledChatToolCalls(ctx, database.UpsertCanceledChatToolCallsParams{
-			IDs:        tombstoneIDs,
-			ChatID:     chat.ID,
-			MessageID:  messageID,
-			ToolNames:  tombstoneNames,
-			CanceledAt: canceledAt,
-		}); err != nil {
-			return nil, xerrors.Errorf("upsert canceled chat tool call tombstones: %w", err)
 		}
 	}
 
-	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
-	if err != nil {
-		return nil, err
-	}
-	modelConfigID := uuid.NullUUID{UUID: chat.LastModelConfigID, Valid: chat.LastModelConfigID != uuid.Nil}
-	result := make([]chatstate.Message, 0, len(projected)+1)
-	for _, pm := range projected {
-		result = append(result, chatstate.Message{
-			Role:           pm.Role,
-			Content:        pm.Content,
-			Visibility:     pm.Visibility,
-			ModelConfigID:  modelConfigID,
-			ContentVersion: chatprompt.CurrentContentVersion,
-		})
-	}
-
-	// Bill the interval union once on a dedicated usage record so
-	// cancellation rows stay free of batch-level runtime.
-	stamp, ok, err := batchUsageMessage(
-		chat.LastModelConfigID,
-		chatprompt.CurrentContentVersion,
-		chatloop.BilledIntervalsDuration(intervals),
-		len(intervals),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		result = append(result, stamp)
-	}
-	return result, nil
+	return chatstate.ClosePendingToolCalls(ctx, store, logger, chatstate.ClosePendingToolCallsInput{
+		Chat:              chat,
+		MessageID:         messageID,
+		Calls:             localCalls,
+		Reason:            interruptedToolResultErrorMessage,
+		ClosedAt:          interruptedAt,
+		AgentCanceled:     canceled,
+		FallbackIntervals: fallbackIntervals,
+		TruncateText: func(text string) string {
+			truncated, _ := chatloop.TruncateToolResultText(text, chatloop.ToolResultByteBudget(0))
+			return truncated
+		},
+		BillDispatched: true,
+	})
 }
 
 // dropFileOnlyAssistantMessages removes buffered assistant messages that

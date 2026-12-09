@@ -30,6 +30,14 @@ const (
 	// unsafe re-execution of side effects.
 	ToolCallDecodeErrorMessage = "tool call outcome could not be decoded; inspect current state before retrying"
 
+	// InterruptedAtMostOnceToolMessage is the error message returned when a
+	// dispatched at_most_once tool call is interrupted before completing.
+	InterruptedAtMostOnceToolMessage = "tool call was interrupted while in progress; the operation may have completed. Verify current state before retrying."
+
+	// ToolCallRecoveryClassAtMostOnce identifies tool calls whose side effects
+	// cannot be safely re-executed once dispatched.
+	ToolCallRecoveryClassAtMostOnce = "at_most_once"
+
 	// ToolBatchUsagePartType marks the dedicated billing record for a local
 	// tool batch. Internal to chatd: the row is persisted with model
 	// visibility so it never reaches the API or SSE, and prompt replay drops
