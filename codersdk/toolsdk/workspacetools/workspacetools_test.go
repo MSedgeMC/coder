@@ -43,6 +43,14 @@ func TestExecute(t *testing.T) {
 				req:     workspacetools.ExecuteRequest{Command: "true", Timeout: ptr.Ref("soon")},
 				wantErr: `invalid timeout "soon"`,
 			},
+			"ZeroTimeout": {
+				req:     workspacetools.ExecuteRequest{Command: "true", Timeout: ptr.Ref("0s")},
+				wantErr: "timeout must be positive; use run_in_background=true for non-blocking starts",
+			},
+			"NegativeTimeout": {
+				req:     workspacetools.ExecuteRequest{Command: "true", Timeout: ptr.Ref("-5s")},
+				wantErr: "timeout must be positive; use run_in_background=true for non-blocking starts",
+			},
 			"TimeoutOverMax": {
 				req: workspacetools.ExecuteRequest{
 					Command:    "true",
@@ -101,6 +109,7 @@ func TestExecute(t *testing.T) {
 		_, err := workspacetools.Execute(testutil.Context(t, testutil.WaitShort), conn, workspacetools.ExecuteRequest{
 			Command:         "true",
 			RunInBackground: true,
+			Timeout:         ptr.Ref("0s"),
 			Env:             map[string]string{"PAGER": "less", "EXTRA": "yes"},
 		})
 		require.NoError(t, err)
