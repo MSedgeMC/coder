@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path"
@@ -12,12 +13,14 @@ import (
 
 	"cdr.dev/slog/v3"
 	"github.com/coder/coder/v2/agent/agentchat"
+	"github.com/coder/coder/v2/agent/agenttoolcall"
 	"github.com/coder/coder/v2/coderd/httpapi"
 	"github.com/coder/coder/v2/coderd/httpmw/loggermw"
 	"github.com/coder/coder/v2/coderd/tracing"
 	"github.com/coder/coder/v2/codersdk"
 	"github.com/coder/coder/v2/codersdk/workspacesdk"
 	"github.com/coder/coder/v2/httpmw"
+	"github.com/coder/quartz"
 )
 
 const (
@@ -29,6 +32,16 @@ const (
 	// toolCallCancelWriteTimeout covers waiting on an in-flight call plus 30s.
 	toolCallCancelWriteTimeout = 60 * time.Second
 )
+
+// newAgentToolCalls constructs the agent's tool-call deduplication table with
+// the production route detachment policy.
+func newAgentToolCalls(
+	ctx context.Context,
+	clock quartz.Clock,
+	cancel func(ctx context.Context, chatID, id uuid.UUID),
+) *agenttoolcall.Table {
+	return agenttoolcall.New(ctx, clock, cancel, agenttoolcall.WithDetach(shouldDetachToolCall))
+}
 
 // shouldDetachToolCall reports whether r should run with a context detached
 // from the first caller's request cancellation. Only short/atomic and

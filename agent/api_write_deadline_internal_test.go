@@ -30,6 +30,7 @@ import (
 	"github.com/coder/coder/v2/agent/agentpreview"
 	"github.com/coder/coder/v2/agent/agentproc"
 	"github.com/coder/coder/v2/agent/agenttoolcall"
+	"github.com/coder/coder/v2/agent/usershell"
 	"github.com/coder/coder/v2/agent/x/agentacp"
 	"github.com/coder/coder/v2/agent/x/agentdesktop"
 	"github.com/coder/coder/v2/agent/x/agentmcp"
@@ -436,7 +437,7 @@ func TestAPIHandler_ProductionMiddlewareWiring(t *testing.T) {
 		gitAPI:             agentgit.NewAPI(logger.Named("git"), pathStore),
 		processAPI:         procAPI,
 		previewAPI:         agentpreview.NewAPI(),
-		toolCalls:          agenttoolcall.New(ctx, clock, procAPI.CancelToolCall, agenttoolcall.WithDetach(shouldDetachToolCall)),
+		toolCalls:          newAgentToolCalls(ctx, clock, procAPI.CancelToolCall),
 		desktopAPI:         agentdesktop.NewAPI(logger.Named("desktop"), desktop, clock),
 		mcpManager:         mcpMgr,
 		mcpAPI:             agentmcp.NewAPI(mcpMgr),
@@ -542,88 +543,103 @@ func TestAPIHandler_ProductionMiddlewareWiring(t *testing.T) {
 	require.Equal(t, http.StatusOK, cancelRes.StatusCode)
 	require.NoError(t, testutil.RequireReceive(ctx, t, inFlightDone))
 
-	// 5. Real /api/v0/edit-files IS detached: if caller #1 disconnects after
-	// sending the body while the handler is blocked, the production WithDetach
-	// wiring lets the edit finish and cache 200 OK for retry.
-	editPath := filepath.Join(t.TempDir(), "detached-edit.txt")
-	require.NoError(t, afero.WriteFile(fs, editPath, []byte("before"), 0o600))
-	editFS := &blockingRenameFs{
-		Fs:      fs,
-		entered: make(chan struct{}, 1),
-		release: make(chan struct{}),
-	}
-	t.Cleanup(editFS.close)
-	a.filesAPI = agentfiles.NewAPI(logger.Named("files"), editFS, pathStore)
-	editSrv := httptest.NewUnstartedServer(a.apiHandler(upgrader))
-	editSrv.Config.ReadHeaderTimeout = testutil.WaitShort
-	editSrv.Config.WriteTimeout = serverWriteTimeout
-	editSrv.Start()
-	t.Cleanup(editSrv.Close)
+	// 5. Real /api/v0/acp/sessions IS detached: ACP checks r.Context().Err(),
+	// so if newAgentToolCalls failed to detach /api/v0/acp/sessions, canceling
+	// caller #1 while UpdateEnv is blocked would cancel Create and cache a 409
+	// indeterminate response instead of ACP's real 503 Unavailable.
+	acpHome := t.TempDir()
+	acpWorkDir := t.TempDir()
+	acpFS := afero.NewOsFs()
+	require.NoError(t, os.MkdirAll(filepath.Join(acpHome, ".coder", "acp"), 0o750))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(acpHome, ".coder", "acp", "test-harness.json"),
+		[]byte(`{"command":"false"}`),
+		0o600,
+	))
 
-	editToolID := uuid.New()
-	editPayload, err := json.Marshal(workspacesdk.FileEditRequest{
-		Files: []workspacesdk.FileEdits{{
-			Path:  editPath,
-			Edits: []workspacesdk.FileEdit{{OldText: "before", NewText: "after"}},
-		}},
+	var acpBlockUpdate atomic.Bool
+	acpEntered := make(chan struct{}, 1)
+	acpRelease := make(chan struct{})
+	var acpReleaseOnce sync.Once
+	releaseACP := func() { acpReleaseOnce.Do(func() { close(acpRelease) }) }
+	t.Cleanup(releaseACP)
+
+	acpDetachMgr := agentacp.NewManager(ctx, agentacp.Options{
+		Logger:     logger.Named("acp-detach"),
+		Clock:      clock,
+		Execer:     agentexec.DefaultExecer,
+		Filesystem: acpFS,
+		EnvInfo:    staticEnvInfo{homeDir: acpHome},
+		WorkingDir: func() string { return acpWorkDir },
+		UpdateEnv: func(env []string) ([]string, error) {
+			if acpBlockUpdate.Load() {
+				acpEntered <- struct{}{}
+				<-acpRelease
+			}
+			return env, nil
+		},
+	})
+	t.Cleanup(func() { _ = acpDetachMgr.Close() })
+	require.NoError(t, acpDetachMgr.Reload(ctx))
+	acpBlockUpdate.Store(true)
+
+	a.acpManager = acpDetachMgr
+	a.acpAPI = agentacp.NewAPI(acpDetachMgr)
+
+	acpSrv := httptest.NewUnstartedServer(a.apiHandler(upgrader))
+	acpSrv.Config.ReadHeaderTimeout = testutil.WaitShort
+	acpSrv.Config.WriteTimeout = serverWriteTimeout
+	acpSrv.Start()
+	t.Cleanup(acpSrv.Close)
+
+	acpToolID := uuid.New()
+	acpPayload, err := json.Marshal(workspacesdk.ACPCreateSessionRequest{
+		HarnessSlug:      "test-harness",
+		WorkingDirectory: acpWorkDir,
 	})
 	require.NoError(t, err)
-	editCancelCtx, cancelEdit := context.WithCancel(ctx)
-	editDone := make(chan error, 1)
+	acpCancelCtx, cancelACP := context.WithCancel(ctx)
+	acpDone := make(chan error, 1)
 	go func() {
-		req, reqErr := http.NewRequestWithContext(editCancelCtx, http.MethodPost, editSrv.URL+"/api/v0/edit-files", strings.NewReader(string(editPayload)))
+		req, reqErr := http.NewRequestWithContext(acpCancelCtx, http.MethodPost, acpSrv.URL+"/api/v0/acp/sessions", strings.NewReader(string(acpPayload)))
 		if reqErr != nil {
-			editDone <- reqErr
+			acpDone <- reqErr
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
-		req.Header.Set(workspacesdk.CoderToolCallIDHeader, editToolID.String())
+		req.Header.Set(workspacesdk.CoderToolCallIDHeader, acpToolID.String())
 		//nolint:bodyclose // Request is canceled before response arrives.
 		res, doErr := client.Do(req)
 		if res != nil {
 			_ = res.Body.Close()
 		}
-		editDone <- doErr
+		acpDone <- doErr
 	}()
-	testutil.RequireReceive(ctx, t, editFS.entered)
-	cancelEdit()
-	require.Error(t, testutil.RequireReceive(ctx, t, editDone))
-	editFS.close()
+	testutil.RequireReceive(ctx, t, acpEntered)
+	cancelACP()
+	require.Error(t, testutil.RequireReceive(ctx, t, acpDone))
+	releaseACP()
 
-	// Retry with the same tool call ID receives the cached 200 OK without re-applying.
-	retryReq, err := http.NewRequestWithContext(ctx, http.MethodPost, editSrv.URL+"/api/v0/edit-files", strings.NewReader(string(editPayload)))
+	// Retry with the same tool call ID receives ACP's real 503 Service Unavailable
+	// (harness command exited) rather than 409 interrupted, proving Create ran to
+	// completion on a detached context.
+	retryReq, err := http.NewRequestWithContext(ctx, http.MethodPost, acpSrv.URL+"/api/v0/acp/sessions", strings.NewReader(string(acpPayload)))
 	require.NoError(t, err)
 	retryReq.Header.Set("Content-Type", "application/json")
 	retryReq.Header.Set(workspacesdk.CoderChatIDHeader, chatID.String())
-	retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, editToolID.String())
+	retryReq.Header.Set(workspacesdk.CoderToolCallIDHeader, acpToolID.String())
 	retryRes, err := client.Do(retryReq)
 	require.NoError(t, err)
 	defer retryRes.Body.Close()
-	require.Equal(t, http.StatusOK, retryRes.StatusCode)
-	gotBytes, err := afero.ReadFile(fs, editPath)
-	require.NoError(t, err)
-	require.Equal(t, "after", string(gotBytes))
+	require.Equal(t, http.StatusServiceUnavailable, retryRes.StatusCode)
 }
 
-// blockingRenameFs pauses the first Rename so tests can cancel caller #1 after
-// body upload and verify detached completion in production apiHandler wiring.
-type blockingRenameFs struct {
-	afero.Fs
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-	hit     atomic.Bool
+type staticEnvInfo struct {
+	usershell.SystemEnvInfo
+	homeDir string
 }
 
-func (b *blockingRenameFs) close() {
-	b.once.Do(func() { close(b.release) })
-}
+var _ usershell.EnvInfoer = staticEnvInfo{}
 
-func (b *blockingRenameFs) Rename(oldname, newname string) error {
-	if b.hit.CompareAndSwap(false, true) {
-		b.entered <- struct{}{}
-		<-b.release
-	}
-	return b.Fs.Rename(oldname, newname)
-}
+func (s staticEnvInfo) HomeDir() (string, error) { return s.homeDir, nil }
