@@ -380,10 +380,9 @@ func ExitedResult(resp workspacesdk.ProcessOutputResponse) ExecuteResult {
 }
 
 // snapshotTimedOutProcess takes a single non-blocking snapshot after a
-// command's declared timeout has already elapsed (for example when retrying in
-// the headroom window). If the process already exited, it returns the normal
-// ExitedResult; otherwise it returns the standard timeout result with the
-// background process ID and output so far.
+// command's declared timeout has already elapsed. If the process already
+// exited, it returns ExitedResult; otherwise it returns the standard
+// timeout result with the background process ID and output so far.
 func snapshotTimedOutProcess(
 	parentCtx context.Context,
 	conn workspacesdk.AgentConn,

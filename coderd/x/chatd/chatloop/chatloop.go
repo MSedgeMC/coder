@@ -1601,9 +1601,9 @@ func (b *toolBatch) runOneWithJournal(
 		}
 	}()
 
-	// Check the journal for an already-terminal (completed/expired) receipt
-	// before tool registry / active checks so a completed call replays even if
-	// its MCP server disappeared or was disabled before retry.
+	// Check for an already-terminal (completed or expired) receipt before
+	// tool registry and active checks so a completed call replays even if its
+	// tool or MCP server is unavailable on retry.
 	if b.opts.Journal != nil && tc.ToolName != chattool.FindToolsName {
 		termRes, found, termErr := b.opts.Journal.LookupTerminal(taskCtx, tc)
 		if termErr != nil {
@@ -1713,10 +1713,10 @@ func (b *toolBatch) runOneWithJournal(
 		Input: tc.Input,
 	})
 
-	// Outer task/batch context canceled: leave the journal row in 'dispatched'
-	// so its original deadline_at is preserved on retry, and mark fatalErr so
-	// metrics, billing completion, observers, serial calls, and SSE publishing
-	// are skipped.
+	// Outer task or batch context canceled: leave the journal row in
+	// 'dispatched' so its original deadline_at is preserved on retry, and set
+	// fatalErr to skip completion metrics, billing, observers, serial calls,
+	// and SSE publishing.
 	if journalActive && taskCtx.Err() != nil {
 		if err != nil {
 			result.Result = fantasy.ToolResultOutputContentError{Error: err}

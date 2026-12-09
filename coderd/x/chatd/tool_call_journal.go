@@ -254,8 +254,8 @@ func computerWaitDuration(rawInput string) time.Duration {
 		}
 	}
 	if parsed, err := openaicomputeruse.ParseInput(rawInput); err == nil && parsed != nil {
-		// Sum wait actions directly without running desktop geometry bounds
-		// checks so larger desktops (e.g. 1440x900+) keep their wait budget.
+		// Sum wait actions directly without desktop geometry bounds checks so
+		// larger desktops (e.g., 1440x900+) keep their wait budget.
 		var total time.Duration
 		for _, a := range parsed.Actions {
 			if a.Type == "wait" {
@@ -327,8 +327,7 @@ func newDBToolCallJournal(
 // LookupTerminal checks whether tc already has a terminal journal receipt
 // (completed or expired) without registering a new dispatch. It verifies the
 // runner's chat fence before replaying so a stale runner cannot reuse another
-// runner's receipts, and lets completed receipts replay even if the tool's MCP
-// server is unavailable on retry.
+// runner's receipts.
 func (j *dbToolCallJournal) LookupTerminal(
 	ctx context.Context,
 	tc fantasy.ToolCallContent,
@@ -346,7 +345,7 @@ func (j *dbToolCallJournal) LookupTerminal(
 	}
 	switch existing.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
-		// Verify chat ownership/status/history fence before replaying.
+		// Verify chat ownership, status, and history_version fence before replaying.
 		chat, err := j.store.GetChatByID(ctx, j.chat.ID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return chatloop.JournalBeginResult{
