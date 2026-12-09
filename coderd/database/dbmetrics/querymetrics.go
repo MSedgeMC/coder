@@ -264,6 +264,22 @@ func (m queryMetricsStore) CalculateAIBridgeInterceptionsTelemetrySummary(ctx co
 	return r0, r1
 }
 
+func (m queryMetricsStore) CancelChatToolCallsForChatAfterMessage(ctx context.Context, arg database.CancelChatToolCallsForChatAfterMessageParams) error {
+	start := time.Now()
+	r0 := m.s.CancelChatToolCallsForChatAfterMessage(ctx, arg)
+	m.queryLatencies.WithLabelValues("CancelChatToolCallsForChatAfterMessage").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "CancelChatToolCallsForChatAfterMessage").Inc()
+	return r0
+}
+
+func (m queryMetricsStore) ClaimCompletedChatToolCallsByMessage(ctx context.Context, arg database.ClaimCompletedChatToolCallsByMessageParams) ([]database.ClaimCompletedChatToolCallsByMessageRow, error) {
+	start := time.Now()
+	r0, r1 := m.s.ClaimCompletedChatToolCallsByMessage(ctx, arg)
+	m.queryLatencies.WithLabelValues("ClaimCompletedChatToolCallsByMessage").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "ClaimCompletedChatToolCallsByMessage").Inc()
+	return r0, r1
+}
+
 func (m queryMetricsStore) ClaimMCPServerUserTokenRefresh(ctx context.Context, arg database.ClaimMCPServerUserTokenRefreshParams) (time.Time, error) {
 	start := time.Now()
 	r0, r1 := m.s.ClaimMCPServerUserTokenRefresh(ctx, arg)
@@ -334,6 +350,22 @@ func (m queryMetricsStore) ClearWorkspaceSecretsByWorkspaceID(ctx context.Contex
 	m.queryLatencies.WithLabelValues("ClearWorkspaceSecretsByWorkspaceID").Observe(time.Since(start).Seconds())
 	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "ClearWorkspaceSecretsByWorkspaceID").Inc()
 	return r0
+}
+
+func (m queryMetricsStore) CommitChatToolCallsByMessage(ctx context.Context, arg database.CommitChatToolCallsByMessageParams) error {
+	start := time.Now()
+	r0 := m.s.CommitChatToolCallsByMessage(ctx, arg)
+	m.queryLatencies.WithLabelValues("CommitChatToolCallsByMessage").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "CommitChatToolCallsByMessage").Inc()
+	return r0
+}
+
+func (m queryMetricsStore) CompleteChatToolCall(ctx context.Context, arg database.CompleteChatToolCallParams) (int64, error) {
+	start := time.Now()
+	r0, r1 := m.s.CompleteChatToolCall(ctx, arg)
+	m.queryLatencies.WithLabelValues("CompleteChatToolCall").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "CompleteChatToolCall").Inc()
+	return r0, r1
 }
 
 func (m queryMetricsStore) CountAIBridgeSessions(ctx context.Context, arg database.CountAIBridgeSessionsParams) (int64, error) {
@@ -856,6 +888,14 @@ func (m queryMetricsStore) DeleteOldTelemetryLocks(ctx context.Context, periodEn
 	return r0
 }
 
+func (m queryMetricsStore) DeleteOldTerminalChatToolCalls(ctx context.Context, arg database.DeleteOldTerminalChatToolCallsParams) (int64, error) {
+	start := time.Now()
+	r0, r1 := m.s.DeleteOldTerminalChatToolCalls(ctx, arg)
+	m.queryLatencies.WithLabelValues("DeleteOldTerminalChatToolCalls").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "DeleteOldTerminalChatToolCalls").Inc()
+	return r0, r1
+}
+
 func (m queryMetricsStore) DeleteOldWorkspaceAgentLogs(ctx context.Context, threshold time.Time) (int64, error) {
 	start := time.Now()
 	r0, r1 := m.s.DeleteOldWorkspaceAgentLogs(ctx, threshold)
@@ -1094,6 +1134,14 @@ func (m queryMetricsStore) DisableForeignKeysAndTriggers(ctx context.Context) er
 	m.queryLatencies.WithLabelValues("DisableForeignKeysAndTriggers").Observe(time.Since(start).Seconds())
 	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "DisableForeignKeysAndTriggers").Inc()
 	return r0
+}
+
+func (m queryMetricsStore) DispatchChatToolCall(ctx context.Context, arg database.DispatchChatToolCallParams) (database.DispatchChatToolCallRow, error) {
+	start := time.Now()
+	r0, r1 := m.s.DispatchChatToolCall(ctx, arg)
+	m.queryLatencies.WithLabelValues("DispatchChatToolCall").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "DispatchChatToolCall").Inc()
+	return r0, r1
 }
 
 func (m queryMetricsStore) EnqueueNotificationMessage(ctx context.Context, arg database.EnqueueNotificationMessageParams) error {
@@ -2029,6 +2077,22 @@ func (m queryMetricsStore) GetChatSystemPromptConfig(ctx context.Context) (datab
 	r0, r1 := m.s.GetChatSystemPromptConfig(ctx)
 	m.queryLatencies.WithLabelValues("GetChatSystemPromptConfig").Observe(time.Since(start).Seconds())
 	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "GetChatSystemPromptConfig").Inc()
+	return r0, r1
+}
+
+func (m queryMetricsStore) GetChatToolCallByID(ctx context.Context, id uuid.UUID) (database.GetChatToolCallByIDRow, error) {
+	start := time.Now()
+	r0, r1 := m.s.GetChatToolCallByID(ctx, id)
+	m.queryLatencies.WithLabelValues("GetChatToolCallByID").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "GetChatToolCallByID").Inc()
+	return r0, r1
+}
+
+func (m queryMetricsStore) GetChatToolCallsByMessage(ctx context.Context, arg database.GetChatToolCallsByMessageParams) ([]database.ChatToolCall, error) {
+	start := time.Now()
+	r0, r1 := m.s.GetChatToolCallsByMessage(ctx, arg)
+	m.queryLatencies.WithLabelValues("GetChatToolCallsByMessage").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "GetChatToolCallsByMessage").Inc()
 	return r0, r1
 }
 
@@ -6855,6 +6919,14 @@ func (m queryMetricsStore) UpsertBoundaryUsageStats(ctx context.Context, arg dat
 	m.queryLatencies.WithLabelValues("UpsertBoundaryUsageStats").Observe(time.Since(start).Seconds())
 	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "UpsertBoundaryUsageStats").Inc()
 	return r0, r1
+}
+
+func (m queryMetricsStore) UpsertCanceledChatToolCalls(ctx context.Context, arg database.UpsertCanceledChatToolCallsParams) error {
+	start := time.Now()
+	r0 := m.s.UpsertCanceledChatToolCalls(ctx, arg)
+	m.queryLatencies.WithLabelValues("UpsertCanceledChatToolCalls").Observe(time.Since(start).Seconds())
+	m.queryCounts.WithLabelValues(httpmw.ExtractHTTPRoute(ctx), httpmw.ExtractHTTPMethod(ctx), "UpsertCanceledChatToolCalls").Inc()
+	return r0
 }
 
 func (m queryMetricsStore) UpsertChatAdvisorConfig(ctx context.Context, value string) error {

@@ -2166,6 +2166,73 @@ func AllChatTitleSourceValues() []ChatTitleSource {
 	}
 }
 
+type ChatToolCallStatus string
+
+const (
+	ChatToolCallStatusDispatched ChatToolCallStatus = "dispatched"
+	ChatToolCallStatusCompleted  ChatToolCallStatus = "completed"
+	ChatToolCallStatusExpired    ChatToolCallStatus = "expired"
+	ChatToolCallStatusCanceled   ChatToolCallStatus = "canceled"
+	ChatToolCallStatusCommitted  ChatToolCallStatus = "committed"
+)
+
+func (e *ChatToolCallStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ChatToolCallStatus(s)
+	case string:
+		*e = ChatToolCallStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ChatToolCallStatus: %T", src)
+	}
+	return nil
+}
+
+type NullChatToolCallStatus struct {
+	ChatToolCallStatus ChatToolCallStatus `json:"chat_tool_call_status"`
+	Valid              bool               `json:"valid"` // Valid is true if ChatToolCallStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullChatToolCallStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.ChatToolCallStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ChatToolCallStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullChatToolCallStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ChatToolCallStatus), nil
+}
+
+func (e ChatToolCallStatus) Valid() bool {
+	switch e {
+	case ChatToolCallStatusDispatched,
+		ChatToolCallStatusCompleted,
+		ChatToolCallStatusExpired,
+		ChatToolCallStatusCanceled,
+		ChatToolCallStatusCommitted:
+		return true
+	}
+	return false
+}
+
+func AllChatToolCallStatusValues() []ChatToolCallStatus {
+	return []ChatToolCallStatus{
+		ChatToolCallStatusDispatched,
+		ChatToolCallStatusCompleted,
+		ChatToolCallStatusExpired,
+		ChatToolCallStatusCanceled,
+		ChatToolCallStatusCommitted,
+	}
+}
+
 type ConnectionLogMethod string
 
 const (
@@ -5775,6 +5842,22 @@ type ChatTable struct {
 	TitleSource ChatTitleSource `db:"title_source" json:"title_source"`
 	// Orders title events, because title writes do not change updated_at. Rows from before this column existed have the migration time.
 	TitleUpdatedAt time.Time `db:"title_updated_at" json:"title_updated_at"`
+}
+
+type ChatToolCall struct {
+	ID            uuid.UUID             `db:"id" json:"id"`
+	ChatID        uuid.UUID             `db:"chat_id" json:"chat_id"`
+	MessageID     int64                 `db:"message_id" json:"message_id"`
+	ToolName      string                `db:"tool_name" json:"tool_name"`
+	Status        ChatToolCallStatus    `db:"status" json:"status"`
+	RecoveryClass string                `db:"recovery_class" json:"recovery_class"`
+	DispatchedAt  time.Time             `db:"dispatched_at" json:"dispatched_at"`
+	DeadlineAt    time.Time             `db:"deadline_at" json:"deadline_at"`
+	StartedAt     time.Time             `db:"started_at" json:"started_at"`
+	CompletedAt   sql.NullTime          `db:"completed_at" json:"completed_at"`
+	State         pqtype.NullRawMessage `db:"state" json:"state"`
+	Result        pqtype.NullRawMessage `db:"result" json:"result"`
+	UpdatedAt     time.Time             `db:"updated_at" json:"updated_at"`
 }
 
 type ChatUsageLimitConfig struct {

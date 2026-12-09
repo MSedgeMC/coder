@@ -51,6 +51,10 @@ const (
 	// Chat debug run deletions can cascade into steps with large JSONB
 	// payloads, so they use the same conservative batch size.
 	chatDebugRunsBatchSize = 1000
+	// Terminal chat_tool_calls rows are kept briefly as tombstones and for
+	// debugging, then purged in bounded batches.
+	chatToolCallTerminalRetention = 24 * time.Hour
+	chatToolCallsBatchSize        = 5000
 	// Chat search tsvector backfill is capped at 5 batches of 10k
 	// rows per tick. Benchmarks on a dogfood-class machine (EPYC 9454P)
 	// with containerized Postgres were measured to take ~800ms per batch.
@@ -339,6 +343,15 @@ func (i *instance) purgeTick(ctx context.Context, db database.Store, start time.
 			}
 		}
 
+		deleteOldChatToolCallsBefore := start.Add(-chatToolCallTerminalRetention)
+		purgedChatToolCalls, err := tx.DeleteOldTerminalChatToolCalls(ctx, database.DeleteOldTerminalChatToolCallsParams{
+			BeforeTime: deleteOldChatToolCallsBefore,
+			LimitCount: chatToolCallsBatchSize,
+		})
+		if err != nil {
+			return xerrors.Errorf("failed to delete old terminal chat tool calls: %w", err)
+		}
+
 		// Backfill search_tsv tsvector on chat_messages in batches. Doing this here because it's
 		// potentially too much for a regular migration, especially on larger deployments:
 		// - Each row with search_tsv = NULL is present in idx_chat_messages_search_tsv_pending.
@@ -392,6 +405,7 @@ func (i *instance) purgeTick(ctx context.Context, db database.Store, start time.
 			slog.F("chats", purgedChats),
 			slog.F("chat_files", purgedChatFiles),
 			slog.F("chat_debug_runs", purgedChatDebugRuns),
+			slog.F("chat_tool_calls", purgedChatToolCalls),
 			slog.F("chat_search_rows_backfilled", backfilledChatSearchRows),
 			slog.F("duration", i.clk.Since(start)),
 		)
@@ -408,6 +422,7 @@ func (i *instance) purgeTick(ctx context.Context, db database.Store, start time.
 			i.recordsPurged.WithLabelValues("chats").Add(float64(purgedChats))
 			i.recordsPurged.WithLabelValues("chat_debug_runs").Add(float64(purgedChatDebugRuns))
 			i.recordsPurged.WithLabelValues("chat_files").Add(float64(purgedChatFiles))
+			i.recordsPurged.WithLabelValues("chat_tool_calls").Add(float64(purgedChatToolCalls))
 		}
 		if i.chatSearchRowsBackfilled != nil {
 			i.chatSearchRowsBackfilled.Add(float64(backfilledChatSearchRows))

@@ -16606,6 +16606,428 @@ func (q *sqlQuerier) UpsertChatHeartbeat(ctx context.Context, arg UpsertChatHear
 	return err
 }
 
+const cancelChatToolCallsForChatAfterMessage = `-- name: CancelChatToolCallsForChatAfterMessage :exec
+UPDATE chat_tool_calls
+SET
+    status = 'canceled',
+    result = NULL,
+    state = NULL,
+    updated_at = statement_timestamp()
+WHERE chat_id = $1::uuid
+  AND message_id >= $2::bigint
+  AND status IN ('dispatched', 'completed', 'expired')
+`
+
+type CancelChatToolCallsForChatAfterMessageParams struct {
+	ChatID       uuid.UUID `db:"chat_id" json:"chat_id"`
+	MinMessageID int64     `db:"min_message_id" json:"min_message_id"`
+}
+
+func (q *sqlQuerier) CancelChatToolCallsForChatAfterMessage(ctx context.Context, arg CancelChatToolCallsForChatAfterMessageParams) error {
+	_, err := q.db.ExecContext(ctx, cancelChatToolCallsForChatAfterMessage, arg.ChatID, arg.MinMessageID)
+	return err
+}
+
+const claimCompletedChatToolCallsByMessage = `-- name: ClaimCompletedChatToolCallsByMessage :many
+WITH claimed AS (
+    SELECT
+        id, chat_id, message_id, tool_name, status, recovery_class,
+        dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
+    FROM chat_tool_calls
+    WHERE chat_id = $1::uuid
+      AND message_id = $2::bigint
+      AND status IN ('completed', 'expired')
+    FOR UPDATE
+),
+updated AS (
+    UPDATE chat_tool_calls
+    SET
+        status = 'committed',
+        result = NULL,
+        state = NULL,
+        updated_at = statement_timestamp()
+    FROM claimed
+    WHERE chat_tool_calls.id = claimed.id
+)
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
+FROM claimed
+`
+
+type ClaimCompletedChatToolCallsByMessageParams struct {
+	ChatID    uuid.UUID `db:"chat_id" json:"chat_id"`
+	MessageID int64     `db:"message_id" json:"message_id"`
+}
+
+type ClaimCompletedChatToolCallsByMessageRow struct {
+	ID            uuid.UUID             `db:"id" json:"id"`
+	ChatID        uuid.UUID             `db:"chat_id" json:"chat_id"`
+	MessageID     int64                 `db:"message_id" json:"message_id"`
+	ToolName      string                `db:"tool_name" json:"tool_name"`
+	Status        ChatToolCallStatus    `db:"status" json:"status"`
+	RecoveryClass string                `db:"recovery_class" json:"recovery_class"`
+	DispatchedAt  time.Time             `db:"dispatched_at" json:"dispatched_at"`
+	DeadlineAt    time.Time             `db:"deadline_at" json:"deadline_at"`
+	StartedAt     time.Time             `db:"started_at" json:"started_at"`
+	CompletedAt   sql.NullTime          `db:"completed_at" json:"completed_at"`
+	State         pqtype.NullRawMessage `db:"state" json:"state"`
+	Result        pqtype.NullRawMessage `db:"result" json:"result"`
+	UpdatedAt     time.Time             `db:"updated_at" json:"updated_at"`
+}
+
+func (q *sqlQuerier) ClaimCompletedChatToolCallsByMessage(ctx context.Context, arg ClaimCompletedChatToolCallsByMessageParams) ([]ClaimCompletedChatToolCallsByMessageRow, error) {
+	rows, err := q.db.QueryContext(ctx, claimCompletedChatToolCallsByMessage, arg.ChatID, arg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ClaimCompletedChatToolCallsByMessageRow
+	for rows.Next() {
+		var i ClaimCompletedChatToolCallsByMessageRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChatID,
+			&i.MessageID,
+			&i.ToolName,
+			&i.Status,
+			&i.RecoveryClass,
+			&i.DispatchedAt,
+			&i.DeadlineAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.State,
+			&i.Result,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const commitChatToolCallsByMessage = `-- name: CommitChatToolCallsByMessage :exec
+UPDATE chat_tool_calls
+SET
+    status = 'committed',
+    result = NULL,
+    state = NULL,
+    updated_at = statement_timestamp()
+WHERE chat_id = $1::uuid
+  AND message_id = $2::bigint
+  AND status IN ('dispatched', 'completed', 'expired')
+`
+
+type CommitChatToolCallsByMessageParams struct {
+	ChatID    uuid.UUID `db:"chat_id" json:"chat_id"`
+	MessageID int64     `db:"message_id" json:"message_id"`
+}
+
+func (q *sqlQuerier) CommitChatToolCallsByMessage(ctx context.Context, arg CommitChatToolCallsByMessageParams) error {
+	_, err := q.db.ExecContext(ctx, commitChatToolCallsByMessage, arg.ChatID, arg.MessageID)
+	return err
+}
+
+const completeChatToolCall = `-- name: CompleteChatToolCall :execrows
+UPDATE chat_tool_calls
+SET
+    status = $1::chat_tool_call_status,
+    result = $2::jsonb,
+    completed_at = $3::timestamptz,
+    updated_at = statement_timestamp()
+WHERE id = $4::uuid
+  AND status = 'dispatched'
+`
+
+type CompleteChatToolCallParams struct {
+	Status      ChatToolCallStatus `db:"status" json:"status"`
+	Result      json.RawMessage    `db:"result" json:"result"`
+	CompletedAt time.Time          `db:"completed_at" json:"completed_at"`
+	ID          uuid.UUID          `db:"id" json:"id"`
+}
+
+func (q *sqlQuerier) CompleteChatToolCall(ctx context.Context, arg CompleteChatToolCallParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, completeChatToolCall,
+		arg.Status,
+		arg.Result,
+		arg.CompletedAt,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteOldTerminalChatToolCalls = `-- name: DeleteOldTerminalChatToolCalls :execrows
+WITH deletable AS (
+    SELECT id
+    FROM chat_tool_calls
+    WHERE status IN ('committed', 'canceled')
+      AND updated_at < $1::timestamptz
+    ORDER BY updated_at ASC
+    LIMIT $2::int
+)
+DELETE FROM chat_tool_calls
+USING deletable
+WHERE chat_tool_calls.id = deletable.id
+`
+
+type DeleteOldTerminalChatToolCallsParams struct {
+	BeforeTime time.Time `db:"before_time" json:"before_time"`
+	LimitCount int32     `db:"limit_count" json:"limit_count"`
+}
+
+func (q *sqlQuerier) DeleteOldTerminalChatToolCalls(ctx context.Context, arg DeleteOldTerminalChatToolCallsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteOldTerminalChatToolCalls, arg.BeforeTime, arg.LimitCount)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const dispatchChatToolCall = `-- name: DispatchChatToolCall :one
+INSERT INTO chat_tool_calls (
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at
+)
+SELECT
+    $1::uuid,
+    fence.id,
+    $2::bigint,
+    $3::text,
+    'dispatched'::chat_tool_call_status,
+    $4::text,
+    statement_timestamp(),
+    statement_timestamp() + ($5::bigint || ' ms')::interval,
+    $6::timestamptz
+FROM (
+    SELECT id
+    FROM chats
+    WHERE id = $7::uuid
+      AND status = 'running'
+      AND NOT archived
+      AND runner_id = $8::uuid
+      AND history_version = $9::bigint
+    FOR SHARE
+) AS fence
+ON CONFLICT (id) DO NOTHING
+RETURNING
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    statement_timestamp()::timestamptz AS db_now
+`
+
+type DispatchChatToolCallParams struct {
+	ID             uuid.UUID `db:"id" json:"id"`
+	MessageID      int64     `db:"message_id" json:"message_id"`
+	ToolName       string    `db:"tool_name" json:"tool_name"`
+	RecoveryClass  string    `db:"recovery_class" json:"recovery_class"`
+	BudgetMs       int64     `db:"budget_ms" json:"budget_ms"`
+	StartedAt      time.Time `db:"started_at" json:"started_at"`
+	ChatID         uuid.UUID `db:"chat_id" json:"chat_id"`
+	RunnerID       uuid.UUID `db:"runner_id" json:"runner_id"`
+	HistoryVersion int64     `db:"history_version" json:"history_version"`
+}
+
+type DispatchChatToolCallRow struct {
+	ID            uuid.UUID             `db:"id" json:"id"`
+	ChatID        uuid.UUID             `db:"chat_id" json:"chat_id"`
+	MessageID     int64                 `db:"message_id" json:"message_id"`
+	ToolName      string                `db:"tool_name" json:"tool_name"`
+	Status        ChatToolCallStatus    `db:"status" json:"status"`
+	RecoveryClass string                `db:"recovery_class" json:"recovery_class"`
+	DispatchedAt  time.Time             `db:"dispatched_at" json:"dispatched_at"`
+	DeadlineAt    time.Time             `db:"deadline_at" json:"deadline_at"`
+	StartedAt     time.Time             `db:"started_at" json:"started_at"`
+	CompletedAt   sql.NullTime          `db:"completed_at" json:"completed_at"`
+	State         pqtype.NullRawMessage `db:"state" json:"state"`
+	Result        pqtype.NullRawMessage `db:"result" json:"result"`
+	UpdatedAt     time.Time             `db:"updated_at" json:"updated_at"`
+	DbNow         time.Time             `db:"db_now" json:"db_now"`
+}
+
+func (q *sqlQuerier) DispatchChatToolCall(ctx context.Context, arg DispatchChatToolCallParams) (DispatchChatToolCallRow, error) {
+	row := q.db.QueryRowContext(ctx, dispatchChatToolCall,
+		arg.ID,
+		arg.MessageID,
+		arg.ToolName,
+		arg.RecoveryClass,
+		arg.BudgetMs,
+		arg.StartedAt,
+		arg.ChatID,
+		arg.RunnerID,
+		arg.HistoryVersion,
+	)
+	var i DispatchChatToolCallRow
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.MessageID,
+		&i.ToolName,
+		&i.Status,
+		&i.RecoveryClass,
+		&i.DispatchedAt,
+		&i.DeadlineAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.State,
+		&i.Result,
+		&i.UpdatedAt,
+		&i.DbNow,
+	)
+	return i, err
+}
+
+const getChatToolCallByID = `-- name: GetChatToolCallByID :one
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at,
+    statement_timestamp()::timestamptz AS db_now
+FROM chat_tool_calls
+WHERE id = $1::uuid
+`
+
+type GetChatToolCallByIDRow struct {
+	ID            uuid.UUID             `db:"id" json:"id"`
+	ChatID        uuid.UUID             `db:"chat_id" json:"chat_id"`
+	MessageID     int64                 `db:"message_id" json:"message_id"`
+	ToolName      string                `db:"tool_name" json:"tool_name"`
+	Status        ChatToolCallStatus    `db:"status" json:"status"`
+	RecoveryClass string                `db:"recovery_class" json:"recovery_class"`
+	DispatchedAt  time.Time             `db:"dispatched_at" json:"dispatched_at"`
+	DeadlineAt    time.Time             `db:"deadline_at" json:"deadline_at"`
+	StartedAt     time.Time             `db:"started_at" json:"started_at"`
+	CompletedAt   sql.NullTime          `db:"completed_at" json:"completed_at"`
+	State         pqtype.NullRawMessage `db:"state" json:"state"`
+	Result        pqtype.NullRawMessage `db:"result" json:"result"`
+	UpdatedAt     time.Time             `db:"updated_at" json:"updated_at"`
+	DbNow         time.Time             `db:"db_now" json:"db_now"`
+}
+
+func (q *sqlQuerier) GetChatToolCallByID(ctx context.Context, id uuid.UUID) (GetChatToolCallByIDRow, error) {
+	row := q.db.QueryRowContext(ctx, getChatToolCallByID, id)
+	var i GetChatToolCallByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.MessageID,
+		&i.ToolName,
+		&i.Status,
+		&i.RecoveryClass,
+		&i.DispatchedAt,
+		&i.DeadlineAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.State,
+		&i.Result,
+		&i.UpdatedAt,
+		&i.DbNow,
+	)
+	return i, err
+}
+
+const getChatToolCallsByMessage = `-- name: GetChatToolCallsByMessage :many
+SELECT
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at, completed_at, state, result, updated_at
+FROM chat_tool_calls
+WHERE chat_id = $1::uuid
+  AND message_id = $2::bigint
+`
+
+type GetChatToolCallsByMessageParams struct {
+	ChatID    uuid.UUID `db:"chat_id" json:"chat_id"`
+	MessageID int64     `db:"message_id" json:"message_id"`
+}
+
+func (q *sqlQuerier) GetChatToolCallsByMessage(ctx context.Context, arg GetChatToolCallsByMessageParams) ([]ChatToolCall, error) {
+	rows, err := q.db.QueryContext(ctx, getChatToolCallsByMessage, arg.ChatID, arg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChatToolCall
+	for rows.Next() {
+		var i ChatToolCall
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChatID,
+			&i.MessageID,
+			&i.ToolName,
+			&i.Status,
+			&i.RecoveryClass,
+			&i.DispatchedAt,
+			&i.DeadlineAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.State,
+			&i.Result,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const upsertCanceledChatToolCalls = `-- name: UpsertCanceledChatToolCalls :exec
+INSERT INTO chat_tool_calls (
+    id, chat_id, message_id, tool_name, status, recovery_class,
+    dispatched_at, deadline_at, started_at
+)
+SELECT
+    unnest($1::uuid[]),
+    $2::uuid,
+    $3::bigint,
+    unnest($4::text[]),
+    'canceled'::chat_tool_call_status,
+    'canceled',
+    statement_timestamp(),
+    statement_timestamp(),
+    $5::timestamptz
+ON CONFLICT (id) DO UPDATE
+SET
+    status = 'canceled',
+    result = NULL,
+    state = NULL,
+    updated_at = statement_timestamp()
+WHERE chat_tool_calls.status = 'dispatched'
+`
+
+type UpsertCanceledChatToolCallsParams struct {
+	IDs        []uuid.UUID `db:"ids" json:"ids"`
+	ChatID     uuid.UUID   `db:"chat_id" json:"chat_id"`
+	MessageID  int64       `db:"message_id" json:"message_id"`
+	ToolNames  []string    `db:"tool_names" json:"tool_names"`
+	CanceledAt time.Time   `db:"canceled_at" json:"canceled_at"`
+}
+
+func (q *sqlQuerier) UpsertCanceledChatToolCalls(ctx context.Context, arg UpsertCanceledChatToolCallsParams) error {
+	_, err := q.db.ExecContext(ctx, upsertCanceledChatToolCalls,
+		pq.Array(arg.IDs),
+		arg.ChatID,
+		arg.MessageID,
+		pq.Array(arg.ToolNames),
+		arg.CanceledAt,
+	)
+	return err
+}
+
 const batchUpsertConnectionLogs = `-- name: BatchUpsertConnectionLogs :exec
 INSERT INTO connection_logs (
     id, connect_time, organization_id, workspace_owner_id, workspace_id,

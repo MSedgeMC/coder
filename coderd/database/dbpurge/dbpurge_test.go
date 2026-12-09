@@ -3401,3 +3401,78 @@ func TestBackfillChatMessagesSearchTsv(t *testing.T) {
 		testutil.TryReceive(ctx, t, done)
 	})
 }
+
+//nolint:paralleltest // It uses LockIDDBPurge.
+func TestPurgeChatToolCalls(t *testing.T) {
+	ctx := testutil.Context(t, testutil.WaitLong)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := quartz.NewMock(t)
+	clk.Set(now).MustWait(ctx)
+
+	db, _, rawDB := dbtestutil.NewDBWithSQLDB(t, dbtestutil.WithDumpOnFailure())
+	logger := slogtest.Make(t, &slogtest.Options{IgnoreErrors: true})
+	user := dbgen.User(t, db, database.User{})
+	org := dbgen.Organization(t, db, database.Organization{})
+	_ = dbgen.ChatProvider(t, db, database.ChatProvider{
+		Provider:    "openai",
+		DisplayName: "OpenAI",
+	})
+	modelConfig := dbgen.ChatModelConfig(t, db, database.ChatModelConfig{
+		Model:          "test-model",
+		ContextLimit:   8192,
+		OrganizationID: org.ID,
+	})
+	chat := dbgen.Chat(t, db, database.Chat{
+		OrganizationID:    org.ID,
+		OwnerID:           user.ID,
+		LastModelConfigID: modelConfig.ID,
+	})
+
+	oldTime := now.Add(-25 * time.Hour)
+	recentTime := now.Add(-2 * time.Hour)
+
+	insertRow := func(status database.ChatToolCallStatus, updatedAt time.Time) uuid.UUID {
+		id := uuid.New()
+		_, err := rawDB.ExecContext(ctx, `
+			INSERT INTO chat_tool_calls (
+				id, chat_id, message_id, tool_name, status, recovery_class,
+				dispatched_at, deadline_at, started_at, updated_at
+			) VALUES ($1, $2, 1, 'execute', $3, 'agent_deduped', $4, $4, $4, $4)
+		`, id, chat.ID, status, updatedAt)
+		require.NoError(t, err)
+		return id
+	}
+
+	oldCommitted := insertRow(database.ChatToolCallStatusCommitted, oldTime)
+	oldCanceled := insertRow(database.ChatToolCallStatusCanceled, oldTime)
+	recentCommitted := insertRow(database.ChatToolCallStatusCommitted, recentTime)
+	recentCanceled := insertRow(database.ChatToolCallStatusCanceled, recentTime)
+	oldDispatched := insertRow(database.ChatToolCallStatusDispatched, oldTime)
+	oldCompleted := insertRow(database.ChatToolCallStatusCompleted, oldTime)
+	oldExpired := insertRow(database.ChatToolCallStatusExpired, oldTime)
+
+	reg := prometheus.NewRegistry()
+	done := awaitDoTick(ctx, t, clk)
+	closer := dbpurge.New(ctx, logger, db, &codersdk.DeploymentValues{}, reg, dbpurge.WithClock(clk))
+	defer closer.Close()
+	testutil.TryReceive(ctx, t, done)
+
+	exists := func(id uuid.UUID) bool {
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT count(*) FROM chat_tool_calls WHERE id = $1`, id).Scan(&count))
+		return count == 1
+	}
+
+	require.False(t, exists(oldCommitted), "old committed row should be purged")
+	require.False(t, exists(oldCanceled), "old canceled row should be purged")
+	require.True(t, exists(recentCommitted), "recent committed row should be kept")
+	require.True(t, exists(recentCanceled), "recent canceled row should be kept")
+	require.True(t, exists(oldDispatched), "old dispatched row must not be purged")
+	require.True(t, exists(oldCompleted), "old completed row must not be purged")
+	require.True(t, exists(oldExpired), "old expired row must not be purged")
+
+	purged := promhelp.CounterValue(t, reg, "coderd_dbpurge_records_purged_total", prometheus.Labels{
+		"record_type": "chat_tool_calls",
+	})
+	require.Equal(t, 2, purged)
+}
