@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"cdr.dev/slog/v3"
 	"github.com/coder/coder/v2/agent/agentchat"
 	"github.com/coder/coder/v2/coderd/httpapi"
 	"github.com/coder/coder/v2/coderd/httpmw/loggermw"
@@ -14,6 +18,49 @@ import (
 	"github.com/coder/coder/v2/codersdk/workspacesdk"
 	"github.com/coder/coder/v2/httpmw"
 )
+
+const (
+	// mcpCallToolWriteTimeout covers agentmcp's 60s toolCallTimeout plus 30s
+	// for response marshaling and transport flushing.
+	mcpCallToolWriteTimeout = 90 * time.Second
+	// desktopActionWriteTimeout covers hold_key's 300s max duration plus 30s.
+	desktopActionWriteTimeout = 330 * time.Second
+	// toolCallCancelWriteTimeout covers waiting on an in-flight call plus 30s.
+	toolCallCancelWriteTimeout = 60 * time.Second
+)
+
+// writeDeadlineForPath returns the extended write deadline duration for routes
+// whose handlers legitimately block longer than the agent HTTP server's default
+// 20s WriteTimeout.
+func writeDeadlineForPath(path string) (time.Duration, bool) {
+	switch path {
+	case "/api/v0/mcp/call-tool":
+		return mcpCallToolWriteTimeout, true
+	case "/api/v0/desktop/action":
+		return desktopActionWriteTimeout, true
+	}
+	if strings.HasPrefix(path, "/api/v0/tool-calls/") && strings.HasSuffix(path, "/cancel") {
+		return toolCallCancelWriteTimeout, true
+	}
+	return 0, false
+}
+
+// writeDeadlineMiddleware extends response write deadlines before tool call
+// deduplication so both first requests and retries receive the real deadline.
+func writeDeadlineMiddleware(logger slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if timeout, ok := writeDeadlineForPath(r.URL.Path); ok {
+				controller := http.NewResponseController(rw)
+				err := controller.SetWriteDeadline(time.Now().Add(timeout))
+				if err != nil && !errors.Is(err, http.ErrNotSupported) {
+					logger.Warn(r.Context(), "extend response write deadline", slog.F("path", r.URL.Path), slog.Error(err))
+				}
+			}
+			next.ServeHTTP(rw, r)
+		})
+	}
+}
 
 func (a *agent) apiHandler(upgradeListener *httpUpgrader) http.Handler {
 	r := chi.NewRouter()
@@ -27,7 +74,8 @@ func (a *agent) apiHandler(upgradeListener *httpUpgrader) http.Handler {
 		tracing.Middleware(nil, []string{"/", "/api", "/api/**", "/debug/**"}, "agent"),
 		loggermw.Logger(a.logger, nil),
 		agentchat.Middleware,
-		// Install WriteDeadlineMiddleware before tool call deduplication so retries also get the deadline.
+		// Install write deadline middlewares before tool call deduplication so retries also get the deadline.
+		writeDeadlineMiddleware(a.logger),
 		a.acpAPI.WriteDeadlineMiddleware,
 		a.toolCalls.Middleware,
 	)
