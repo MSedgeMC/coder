@@ -20,8 +20,8 @@ import (
 )
 
 func seedAssistantTwoToolCalls(
-	t *testing.T,
 	ctx context.Context,
+	t *testing.T,
 	f *testFixture,
 	m *chatstate.ChatMachine,
 	chatID uuid.UUID,
@@ -60,8 +60,8 @@ func seedAssistantTwoToolCalls(
 }
 
 func seedCompletedJournalReceipt(
-	t *testing.T,
 	ctx context.Context,
+	t *testing.T,
 	store database.Store,
 	chat database.Chat,
 	assistantMsgID int64,
@@ -77,7 +77,7 @@ func seedCompletedJournalReceipt(
 		MessageID:      assistantMsgID,
 		ToolName:       toolName,
 		RecoveryClass:  "at_most_once",
-		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
 		StartedAt:      now,
 		ChatID:         chat.ID,
 		RunnerID:       chat.RunnerID.UUID,
@@ -111,14 +111,14 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		created := createTestChat(t, f)
 		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
 
-		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-attach", "attach_file", "call-slow", "execute")
+		assistantID, chat := seedAssistantTwoToolCalls(ctx, t, f, m, created.Chat.ID, "call-attach", "attach_file", "call-slow", "execute")
 
 		fileID := uuid.New()
 		attachResp := chattool.WithAttachments(
 			fantasy.NewTextResponse(`{"attached":true}`),
 			chattool.AttachmentMetadata{FileID: fileID, MediaType: "text/plain", Name: "notes.txt"},
 		)
-		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-attach", "attach_file", attachResp)
+		completedID := seedCompletedJournalReceipt(ctx, t, f.DB, chat, assistantID, "call-attach", "attach_file", attachResp)
 		pendingID := chattool.ToolCallID(chat.ID, assistantID, "call-slow")
 
 		// Abandon so the chat becomes unowned running.
@@ -176,8 +176,8 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		created := createTestChat(t, f)
 		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
 
-		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-done", "message_agent", "call-err", "execute")
-		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-done", "message_agent", fantasy.NewTextResponse(`{"sent":true}`))
+		assistantID, chat := seedAssistantTwoToolCalls(ctx, t, f, m, created.Chat.ID, "call-done", "message_agent", "call-err", "execute")
+		completedID := seedCompletedJournalReceipt(ctx, t, f.DB, chat, assistantID, "call-done", "message_agent", fantasy.NewTextResponse(`{"sent":true}`))
 
 		// FinishError parks the chat in E0 while the completed receipt remains in chat_tool_calls.
 		_, err := m.Update(ctx, func(tx *chatstate.Tx, _ database.Store, _ *chatstate.ChatSnapshot) error {
@@ -219,13 +219,13 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		created := createTestChat(t, f)
 		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
 
-		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-done", "attach_file", "call-slow", "execute")
+		assistantID, chat := seedAssistantTwoToolCalls(ctx, t, f, m, created.Chat.ID, "call-done", "attach_file", "call-slow", "execute")
 		fileID := uuid.New()
 		attachResp := chattool.WithAttachments(
 			fantasy.NewTextResponse(`{"attached":true}`),
 			chattool.AttachmentMetadata{FileID: fileID, MediaType: "text/plain", Name: "report.txt"},
 		)
-		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-done", "attach_file", attachResp)
+		completedID := seedCompletedJournalReceipt(ctx, t, f.DB, chat, assistantID, "call-done", "attach_file", attachResp)
 
 		// Queue a message while running so FinishError lands in E1.
 		var queuedID int64
@@ -280,8 +280,8 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
 		firstUserMsgID := created.InitialMessages[0].ID
 
-		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-1", "execute", "call-2", "read_file")
-		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-1", "execute", fantasy.NewTextResponse(`{"ok":true}`))
+		assistantID, chat := seedAssistantTwoToolCalls(ctx, t, f, m, created.Chat.ID, "call-1", "execute", "call-2", "read_file")
+		completedID := seedCompletedJournalReceipt(ctx, t, f.DB, chat, assistantID, "call-1", "execute", fantasy.NewTextResponse(`{"ok":true}`))
 
 		_, err := m.Update(ctx, func(tx *chatstate.Tx, _ database.Store, _ *chatstate.ChatSnapshot) error {
 			_, err := tx.EditMessage(chatstate.EditMessageInput{
@@ -306,8 +306,8 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 		created := createTestChat(t, f)
 		m := chatstate.NewChatMachine(f.DB, f.Pub, created.Chat.ID)
 
-		assistantID, chat := seedAssistantTwoToolCalls(t, ctx, f, m, created.Chat.ID, "call-done", "attach_file", "call-open", "execute")
-		completedID := seedCompletedJournalReceipt(t, ctx, f.DB, chat, assistantID, "call-done", "attach_file", fantasy.NewTextResponse(`{"attached":true}`))
+		assistantID, chat := seedAssistantTwoToolCalls(ctx, t, f, m, created.Chat.ID, "call-done", "attach_file", "call-open", "execute")
+		completedID := seedCompletedJournalReceipt(ctx, t, f.DB, chat, assistantID, "call-done", "attach_file", fantasy.NewTextResponse(`{"attached":true}`))
 
 		// Also leave call-open in 'dispatched'.
 		openID := chattool.ToolCallID(chat.ID, assistantID, "call-open")
@@ -316,7 +316,7 @@ func TestChatStateJournalReceiptsOnUnownedInterruptSendAndQueuePromotion(t *test
 			MessageID:      assistantID,
 			ToolName:       "execute",
 			RecoveryClass:  "agent_deduped",
-			BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
 			StartedAt:      time.Now().UTC(),
 			ChatID:         chat.ID,
 			RunnerID:       chat.RunnerID.UUID,

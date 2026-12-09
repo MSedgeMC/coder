@@ -114,7 +114,7 @@ func buildCommitStepMessages(input buildCommitStepMessagesInput) (stepMessagesFo
 	// Assistant parts already promoted attachments when assistantBlocks is
 	// non-empty; for tool-only steps, buildAssistantParts promoted them into
 	// the leading assistant message above.
-	projected, err := chatprompt.ProjectToolResultMessages(context.Background(), input.logger, projectedInputs, false)
+	projected, err := chatprompt.ProjectToolResultMessages(context.Background(), input.logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{})
 	if err != nil {
 		return stepMessagesForCommit{}, err
 	}

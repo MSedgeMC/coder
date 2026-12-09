@@ -31,6 +31,8 @@ import (
 // 'canceled' tombstones.
 //
 // Returns (nil, nil) when there is nothing to close.
+//
+//nolint:revive // dynamicOnly is a domain flag, not a control flag.
 func synthesizePendingToolCancellations(
 	ctx context.Context,
 	store database.Store,
@@ -134,7 +136,7 @@ func synthesizePendingToolCancellations(
 		}
 	}
 
-	projected, err := chatprompt.ProjectToolResultMessages(ctx, slog.Make(), projectedInputs, true)
+	projected, err := chatprompt.ProjectToolResultMessages(ctx, slog.Make(), projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
 	if err != nil {
 		return nil, err
 	}

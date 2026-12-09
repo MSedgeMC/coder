@@ -372,7 +372,7 @@ func (j *dbToolCallJournal) LookupTerminal(
 				callID, existing.ToolName, tc.ToolName,
 			)
 		}
-		return j.replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), true, nil
+		return replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), true, nil
 	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
 		return chatloop.JournalBeginResult{
 			Action:     chatloop.JournalActionFenceLost,
@@ -447,7 +447,14 @@ func (j *dbToolCallJournal) Begin(
 			startedAt:     row.StartedAt,
 		})
 		remaining := row.DeadlineAt.Sub(row.DbNow)
-		return j.buildRunResult(ctx, row.DispatchedAt, row.DeadlineAt, row.DbNow, row.StartedAt, remaining, hasDeclared), nil
+		return j.buildRunResult(ctx, runResultTiming{
+			dispatchedAt: row.DispatchedAt,
+			deadlineAt:   row.DeadlineAt,
+			dbNow:        row.DbNow,
+			startedAt:    row.StartedAt,
+			remaining:    remaining,
+			hasDeclared:  hasDeclared,
+		}), nil
 	}
 
 	persistedBudget := row.DeadlineAt.Sub(row.DispatchedAt)
@@ -464,7 +471,7 @@ func (j *dbToolCallJournal) Begin(
 
 	switch row.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
-		return j.replayResultFromRow(row.Result, row.StartedAt, row.CompletedAt), nil
+		return replayResultFromRow(row.Result, row.StartedAt, row.CompletedAt), nil
 
 	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
 		return chatloop.JournalBeginResult{
@@ -475,12 +482,19 @@ func (j *dbToolCallJournal) Begin(
 	case database.ChatToolCallStatusDispatched:
 		remaining := row.DeadlineAt.Sub(row.DbNow)
 		if row.RecoveryClass == recoveryClassAtMostOnce {
-			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, true)
+			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, expiryReasonAtMostOnceResume)
 		}
 		if remaining <= 0 {
-			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, false)
+			return j.expireOnResume(ctx, tc, callID, row.RecoveryClass, row.StartedAt, persistedBudget, mcpConfigID, expiryReasonBudgetExceeded)
 		}
-		return j.buildRunResult(ctx, row.DispatchedAt, row.DeadlineAt, row.DbNow, row.StartedAt, remaining, hasDeclared), nil
+		return j.buildRunResult(ctx, runResultTiming{
+			dispatchedAt: row.DispatchedAt,
+			deadlineAt:   row.DeadlineAt,
+			dbNow:        row.DbNow,
+			startedAt:    row.StartedAt,
+			remaining:    remaining,
+			hasDeclared:  hasDeclared,
+		}), nil
 
 	default:
 		return chatloop.JournalBeginResult{}, xerrors.Errorf("unexpected chat tool call status: %s", row.Status)
@@ -499,7 +513,7 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 
 	if input.BudgetExpired {
 		targetStatus = database.ChatToolCallStatusExpired
-		resp = j.synthesizeExpiredResponse(ctx, input.Call, state.id, state.recoveryClass, state.budget, false)
+		resp = j.synthesizeExpiredResponse(ctx, input.Call, state.id, state.recoveryClass, state.budget, expiryReasonBudgetExceeded)
 		providerMeta = nil
 	}
 
@@ -567,6 +581,22 @@ func (j *dbToolCallJournal) Complete(ctx context.Context, input chatloop.Journal
 	}
 }
 
+type toolExpiryReason uint8
+
+const (
+	expiryReasonBudgetExceeded toolExpiryReason = iota
+	expiryReasonAtMostOnceResume
+)
+
+type runResultTiming struct {
+	dispatchedAt time.Time
+	deadlineAt   time.Time
+	dbNow        time.Time
+	startedAt    time.Time
+	remaining    time.Duration
+	hasDeclared  bool
+}
+
 func (j *dbToolCallJournal) expireOnResume(
 	ctx context.Context,
 	tc fantasy.ToolCallContent,
@@ -575,9 +605,9 @@ func (j *dbToolCallJournal) expireOnResume(
 	startedAt time.Time,
 	budget time.Duration,
 	mcpConfigID uuid.UUID,
-	atMostOnceResume bool,
+	reason toolExpiryReason,
 ) (chatloop.JournalBeginResult, error) {
-	resp := j.synthesizeExpiredResponse(ctx, tc, callID, recoveryClass, budget, atMostOnceResume)
+	resp := j.synthesizeExpiredResponse(ctx, tc, callID, recoveryClass, budget, reason)
 	record := chatprompt.ToolCallRecord{
 		Version:           chatprompt.ToolCallRecordVersion,
 		Response:          resp,
@@ -623,7 +653,7 @@ func (j *dbToolCallJournal) expireOnResume(
 	}
 	switch existing.Status {
 	case database.ChatToolCallStatusCompleted, database.ChatToolCallStatusExpired:
-		return j.replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), nil
+		return replayResultFromRow(existing.Result, existing.StartedAt, existing.CompletedAt), nil
 	case database.ChatToolCallStatusCanceled, database.ChatToolCallStatusCommitted:
 		return chatloop.JournalBeginResult{
 			Action:     chatloop.JournalActionFenceLost,
@@ -636,17 +666,15 @@ func (j *dbToolCallJournal) expireOnResume(
 
 func (j *dbToolCallJournal) buildRunResult(
 	ctx context.Context,
-	dispatchedAt, deadlineAt, dbNow, startedAt time.Time,
-	remaining time.Duration,
-	hasDeclared bool,
+	timing runResultTiming,
 ) chatloop.JournalBeginResult {
 	localNow := j.clock.Now()
-	localDeadline := localNow.Add(remaining)
+	localDeadline := localNow.Add(timing.remaining)
 	budgetCtx := chattool.ToolCallBudget{
-		DispatchedAt: dispatchedAt,
+		DispatchedAt: timing.dispatchedAt,
 	}
-	if hasDeclared {
-		remainingDeclared := deadlineAt.Add(-toolBudgetHeadroom).Sub(dbNow)
+	if timing.hasDeclared {
+		remainingDeclared := timing.deadlineAt.Add(-toolBudgetHeadroom).Sub(timing.dbNow)
 		if remainingDeclared < 0 {
 			remainingDeclared = 0
 		}
@@ -657,7 +685,7 @@ func (j *dbToolCallJournal) buildRunResult(
 		Action:        chatloop.JournalActionRun,
 		CallContext:   chattool.WithToolCallBudget(ctx, budgetCtx),
 		LocalDeadline: localDeadline,
-		StartedAt:     startedAt,
+		StartedAt:     timing.startedAt,
 	}
 }
 
@@ -667,9 +695,9 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 	callID uuid.UUID,
 	recoveryClass string,
 	budget time.Duration,
-	atMostOnceResume bool,
+	reason toolExpiryReason,
 ) fantasy.ToolResponse {
-	if atMostOnceResume {
+	if reason == expiryReasonAtMostOnceResume {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"tool call %s was already in progress when the server restarted; the operation may still be running or may have completed. Verify current state before retrying.",
 			tc.ToolName,
@@ -677,7 +705,7 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 	}
 
 	if recoveryClass == recoveryClassWait {
-		return j.synthesizeWaitExpiredResponse(tc)
+		return synthesizeWaitExpiredResponse(tc)
 	}
 
 	// Best-effort agent cancel for cancelable workspace tools on expiry.
@@ -712,11 +740,13 @@ func (j *dbToolCallJournal) synthesizeExpiredResponse(
 	))
 }
 
-func (j *dbToolCallJournal) synthesizeWaitExpiredResponse(tc fantasy.ToolCallContent) fantasy.ToolResponse {
+func synthesizeWaitExpiredResponse(tc fantasy.ToolCallContent) fantasy.ToolResponse {
 	switch tc.ToolName {
 	case "wait_agent":
 		var args waitAgentArgs
-		_ = json.Unmarshal([]byte(tc.Input), &args)
+		if err := json.Unmarshal([]byte(tc.Input), &args); err != nil {
+			args = waitAgentArgs{}
+		}
 		return toolJSONResponse(subagentAwaitResult{
 			ChatID:   strings.TrimSpace(args.ChatID),
 			Status:   "running",
@@ -724,7 +754,9 @@ func (j *dbToolCallJournal) synthesizeWaitExpiredResponse(tc fantasy.ToolCallCon
 		})
 	case "acp_wait_agent":
 		var args acpWaitArgs
-		_ = json.Unmarshal([]byte(tc.Input), &args)
+		if err := json.Unmarshal([]byte(tc.Input), &args); err != nil {
+			args = acpWaitArgs{}
+		}
 		model := map[string]any{
 			"session_id": strings.TrimSpace(args.SessionID),
 			"harness_id": strings.TrimSpace(args.HarnessID),
@@ -778,7 +810,7 @@ func (j *dbToolCallJournal) bestEffortCancelOnAgent(ctx context.Context, callID 
 	}
 }
 
-func (j *dbToolCallJournal) replayResultFromRow(raw pqtype.NullRawMessage, startedAt time.Time, completedAt sql.NullTime) chatloop.JournalBeginResult {
+func replayResultFromRow(raw pqtype.NullRawMessage, startedAt time.Time, completedAt sql.NullTime) chatloop.JournalBeginResult {
 	rec, decErr := decodeRecordFromNullJSON(raw)
 	var done time.Time
 	if completedAt.Valid {

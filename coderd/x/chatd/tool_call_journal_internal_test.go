@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	fantasyopenai "charm.land/fantasy/providers/openai"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/xerrors"
 
 	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/coderd/database"
@@ -47,10 +49,10 @@ func (t *journalTestMCPTool) Run(ctx context.Context, call fantasy.ToolCall) (fa
 	return t.run(ctx, call)
 }
 
-func (t *journalTestMCPTool) ProviderOptions() fantasy.ProviderOptions     { return nil }
-func (t *journalTestMCPTool) SetProviderOptions(_ fantasy.ProviderOptions) {}
-func (t *journalTestMCPTool) IsReadOnlyMCPTool() bool                      { return t.readOnly }
-func (t *journalTestMCPTool) MCPServerConfigID() uuid.UUID                 { return t.configID }
+func (*journalTestMCPTool) ProviderOptions() fantasy.ProviderOptions     { return nil }
+func (*journalTestMCPTool) SetProviderOptions(_ fantasy.ProviderOptions) {}
+func (t *journalTestMCPTool) IsReadOnlyMCPTool() bool                    { return t.readOnly }
+func (t *journalTestMCPTool) MCPServerConfigID() uuid.UUID               { return t.configID }
 
 type journalTestSerialTool struct {
 	name string
@@ -65,9 +67,9 @@ func (t *journalTestSerialTool) Run(ctx context.Context, call fantasy.ToolCall) 
 	return t.run(ctx, call)
 }
 
-func (t *journalTestSerialTool) ProviderOptions() fantasy.ProviderOptions     { return nil }
-func (t *journalTestSerialTool) SetProviderOptions(_ fantasy.ProviderOptions) {}
-func (t *journalTestSerialTool) SerialToolCalls() bool                        { return true }
+func (*journalTestSerialTool) ProviderOptions() fantasy.ProviderOptions     { return nil }
+func (*journalTestSerialTool) SetProviderOptions(_ fantasy.ProviderOptions) {}
+func (*journalTestSerialTool) SerialToolCalls() bool                        { return true }
 
 type journalTestFindTools struct {
 	observedNames   []string
@@ -75,7 +77,7 @@ type journalTestFindTools struct {
 	runs            atomic.Int32
 }
 
-func (t *journalTestFindTools) Info() fantasy.ToolInfo {
+func (*journalTestFindTools) Info() fantasy.ToolInfo {
 	return fantasy.ToolInfo{Name: chattool.FindToolsName}
 }
 
@@ -84,9 +86,9 @@ func (t *journalTestFindTools) Run(_ context.Context, _ fantasy.ToolCall) (fanta
 	return fantasy.NewTextResponse(`{"tools":[]}`), nil
 }
 
-func (t *journalTestFindTools) ProviderOptions() fantasy.ProviderOptions     { return nil }
-func (t *journalTestFindTools) SetProviderOptions(_ fantasy.ProviderOptions) {}
-func (t *journalTestFindTools) SerialToolCalls() bool                        { return true }
+func (*journalTestFindTools) ProviderOptions() fantasy.ProviderOptions     { return nil }
+func (*journalTestFindTools) SetProviderOptions(_ fantasy.ProviderOptions) {}
+func (*journalTestFindTools) SerialToolCalls() bool                        { return true }
 func (t *journalTestFindTools) ObserveStepToolResults(names []string, errored []bool) {
 	t.observedNames = append([]string(nil), names...)
 	t.observedErrored = append([]bool(nil), errored...)
@@ -102,7 +104,7 @@ type journalTestChatEnv struct {
 	modelConfigID  uuid.UUID
 }
 
-func newJournalTestChatEnv(t *testing.T, ctx context.Context, calls []codersdk.ChatMessagePart) journalTestChatEnv {
+func newJournalTestChatEnv(ctx context.Context, t *testing.T, calls []codersdk.ChatMessagePart) journalTestChatEnv {
 	t.Helper()
 	db, ps, rawDB := dbtestutil.NewDBWithSQLDB(t)
 	user := dbgen.User(t, db, database.User{})
@@ -231,7 +233,7 @@ func TestToolCallJournal_FastSiblingReplayAndSlowRetry(t *testing.T) {
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-fast", "attach_file", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-acp", "acp_wait_agent", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-slow", "read_file", json.RawMessage(`{}`)),
@@ -362,7 +364,7 @@ func TestToolCallJournal_AtMostOnceVsReadOnlyMCPAndExpiry(t *testing.T) {
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-mut", "srv__mutate", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-ro", "srv__read", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-wait", "wait_agent", json.RawMessage(`{"chat_id":"11111111-1111-1111-1111-111111111111","timeout_seconds":60}`)),
@@ -425,7 +427,7 @@ func TestToolCallJournal_AtMostOnceVsReadOnlyMCPAndExpiry(t *testing.T) {
 			MessageID:      env.assistantMsgID,
 			ToolName:       tc.ToolName,
 			RecoveryClass:  classifyToolRecovery(tc.ToolName, tool),
-			BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
 			StartedAt:      now,
 			ChatID:         env.chat.ID,
 			RunnerID:       env.runnerID,
@@ -495,7 +497,7 @@ func TestToolCallJournal_ZombieFenceAndSerialHaltAndCASBlock(t *testing.T) {
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-c1", "computer", json.RawMessage(`{"action":"screenshot"}`)),
 		codersdk.ChatMessageToolCall("call-c2", "computer", json.RawMessage(`{"action":"screenshot"}`)),
 	})
@@ -551,7 +553,7 @@ func TestToolCallJournal_FindToolsSkipSpawnDispatchErrorAndUnknownVersion(t *tes
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-mcp", "srv__fail", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-find", chattool.FindToolsName, json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-spawn", spawnAgentToolName, json.RawMessage(`{}`)),
@@ -581,7 +583,7 @@ func TestToolCallJournal_FindToolsSkipSpawnDispatchErrorAndUnknownVersion(t *tes
 			MessageID:      env.assistantMsgID,
 			ToolName:       seed.name,
 			RecoveryClass:  recoveryClassReplayable,
-			BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
 			StartedAt:      now,
 			ChatID:         env.chat.ID,
 			RunnerID:       env.runnerID,
@@ -607,7 +609,7 @@ func TestToolCallJournal_FindToolsSkipSpawnDispatchErrorAndUnknownVersion(t *tes
 		},
 	}
 	findTool := &journalTestFindTools{}
-	dispatchErr := &dispatch.Error{Err: errors.New("hook failed")}
+	dispatchErr := &dispatch.Error{Err: xerrors.New("hook failed")}
 	spawnTool := &journalTestMCPTool{
 		name: spawnAgentToolName,
 		run: func(_ context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
@@ -664,7 +666,7 @@ func TestToolCallJournal_OwnedInterruptProjectsReceiptsAndTombstones(t *testing.
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-attach", "attach_file", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-acp", "acp_wait_agent", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-exec", "execute", json.RawMessage(`{"command":"sleep 60"}`)),
@@ -696,7 +698,7 @@ func TestToolCallJournal_OwnedInterruptProjectsReceiptsAndTombstones(t *testing.
 			MessageID:      env.assistantMsgID,
 			ToolName:       name,
 			RecoveryClass:  recoveryClassAtMostOnce,
-			BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+			BudgetMs:       (15 * time.Minute).Milliseconds(),
 			StartedAt:      startedAt,
 			ChatID:         env.chat.ID,
 			RunnerID:       env.runnerID,
@@ -780,7 +782,7 @@ func TestToolCallJournal_ConcurrentDispatchAndChatMachineUpdateNoDeadlock(t *tes
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("c1", "read_file", json.RawMessage(`{}`)),
 	})
 	_, ps := dbtestutil.NewDB(t)
@@ -796,7 +798,7 @@ func TestToolCallJournal_ConcurrentDispatchAndChatMachineUpdateNoDeadlock(t *tes
 				MessageID:      env.assistantMsgID,
 				ToolName:       "read_file",
 				RecoveryClass:  recoveryClassReplayable,
-				BudgetMs:       int64((5 * time.Minute).Milliseconds()),
+				BudgetMs:       (5 * time.Minute).Milliseconds(),
 				StartedAt:      time.Now().UTC(),
 				ChatID:         env.chat.ID,
 				RunnerID:       env.runnerID,
@@ -859,7 +861,7 @@ func TestToolCallJournal_InFlightBudgetExpiryAndStarvedChatFullBudget(t *testing
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-expire", "wait_agent", json.RawMessage(`{"chat_id":"22222222-2222-2222-2222-222222222222","timeout_seconds":60}`)),
 	})
 
@@ -941,7 +943,7 @@ func TestToolCallJournal_StaleRunnerBlockedOnAlreadyDispatchedRow(t *testing.T) 
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-live", "srv__mutate", json.RawMessage(`{}`)),
 	})
 	calls := []fantasy.ToolCallContent{
@@ -959,7 +961,7 @@ func TestToolCallJournal_StaleRunnerBlockedOnAlreadyDispatchedRow(t *testing.T) 
 		MessageID:      env.assistantMsgID,
 		ToolName:       "srv__mutate",
 		RecoveryClass:  recoveryClassAtMostOnce,
-		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
 		StartedAt:      time.Now().UTC(),
 		ChatID:         env.chat.ID,
 		RunnerID:       podBRunnerID,
@@ -993,7 +995,7 @@ func TestToolCallJournal_ClaimLocksDispatchedRowsAgainstConcurrentComplete(t *te
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-race", "execute", json.RawMessage(`{"command":"sleep 5"}`)),
 	})
 	calls := []fantasy.ToolCallContent{
@@ -1007,7 +1009,7 @@ func TestToolCallJournal_ClaimLocksDispatchedRowsAgainstConcurrentComplete(t *te
 		MessageID:      env.assistantMsgID,
 		ToolName:       "execute",
 		RecoveryClass:  recoveryClassAgentDeduped,
-		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
 		StartedAt:      time.Now().UTC(),
 		ChatID:         env.chat.ID,
 		RunnerID:       env.runnerID,
@@ -1032,7 +1034,7 @@ func TestToolCallJournal_ClaimLocksDispatchedRowsAgainstConcurrentComplete(t *te
 				return err
 			}
 			if len(claimed) != 0 {
-				return errors.New("expected 0 completed rows before upsert")
+				return xerrors.New("expected 0 completed rows before upsert")
 			}
 			close(claimLocked)
 			<-releaseTx1
@@ -1164,7 +1166,7 @@ func TestToolCallJournal_ReplayMissingMCPToolPreservesConfigIDAndResult(t *testi
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-gone", "gone_srv__action", json.RawMessage(`{}`)),
 	})
 	calls := []fantasy.ToolCallContent{
@@ -1180,7 +1182,7 @@ func TestToolCallJournal_ReplayMissingMCPToolPreservesConfigIDAndResult(t *testi
 		MessageID:      env.assistantMsgID,
 		ToolName:       "gone_srv__action",
 		RecoveryClass:  recoveryClassAtMostOnce,
-		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
 		StartedAt:      now,
 		ChatID:         env.chat.ID,
 		RunnerID:       env.runnerID,
@@ -1239,7 +1241,7 @@ func TestToolCallJournal_TransientDBErrorIsRetryableAndExpireCapsBilling(t *test
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-retry", "read_file", json.RawMessage(`{}`)),
 	})
 	calls := []fantasy.ToolCallContent{
@@ -1315,7 +1317,7 @@ func TestComputerWaitDurationLargeOpenAIDesktopAndRecordPostgresRoundTrip(t *tes
 	// Real Postgres JSONB round-trip with binary media, registered OpenAI provider
 	// metadata, NUL bytes, and literal sentinel.
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-media", "computer", json.RawMessage(`{"action":"screenshot"}`)),
 	})
 	callID := chattool.ToolCallID(env.chat.ID, env.assistantMsgID, "call-media")
@@ -1324,7 +1326,7 @@ func TestComputerWaitDurationLargeOpenAIDesktopAndRecordPostgresRoundTrip(t *tes
 		MessageID:      env.assistantMsgID,
 		ToolName:       "computer",
 		RecoveryClass:  recoveryClassAgentDeduped,
-		BudgetMs:       int64((5 * time.Minute).Milliseconds()),
+		BudgetMs:       (5 * time.Minute).Milliseconds(),
 		StartedAt:      time.Now().UTC(),
 		ChatID:         env.chat.ID,
 		RunnerID:       env.runnerID,
@@ -1375,7 +1377,7 @@ func TestOwnedInterrupt_DeduplicatesBufferedAttachmentsAndClosesDynamicSibling(t
 	t.Parallel()
 
 	ctx := testutil.Context(t, testutil.WaitShort)
-	env := newJournalTestChatEnv(t, ctx, []codersdk.ChatMessagePart{
+	env := newJournalTestChatEnv(ctx, t, []codersdk.ChatMessagePart{
 		codersdk.ChatMessageToolCall("call-attach", "attach_file", json.RawMessage(`{}`)),
 		codersdk.ChatMessageToolCall("call-dyn", "client_dynamic_tool", json.RawMessage(`{}`)),
 	})
@@ -1397,7 +1399,7 @@ func TestOwnedInterrupt_DeduplicatesBufferedAttachmentsAndClosesDynamicSibling(t
 		MessageID:      env.assistantMsgID,
 		ToolName:       "attach_file",
 		RecoveryClass:  recoveryClassAtMostOnce,
-		BudgetMs:       int64((15 * time.Minute).Milliseconds()),
+		BudgetMs:       (15 * time.Minute).Milliseconds(),
 		StartedAt:      t0,
 		ChatID:         env.chat.ID,
 		RunnerID:       env.runnerID,
@@ -1438,7 +1440,7 @@ func TestOwnedInterrupt_DeduplicatesBufferedAttachmentsAndClosesDynamicSibling(t
 	filtered := dropFileOnlyAssistantMessages(partialMessages)
 	require.Empty(t, filtered, "buffered file-only assistant message must be dropped when journal owns attachments")
 
-	finalMsgs := append(filtered, committedCancels...)
+	finalMsgs := append(slices.Clone(filtered), committedCancels...)
 	// 0: single promoted assistant file row, 1: attach_file result, 2: dynamic tool cancellation, 3: usage row.
 	require.Len(t, finalMsgs, 4)
 	require.Equal(t, database.ChatMessageRoleAssistant, finalMsgs[0].Role)

@@ -89,11 +89,6 @@ func UnmarshalToolCallRecord(raw []byte) (ToolCallRecord, error) {
 	return record, nil
 }
 
-// MarshalProviderMetadata converts fantasy provider metadata into raw JSON.
-func MarshalProviderMetadata(metadata fantasy.ProviderMetadata) json.RawMessage {
-	return marshalProviderMetadata(metadata)
-}
-
 // UnmarshalProviderMetadata reconstructs fantasy.ProviderMetadata from raw
 // JSON stored in ToolCallRecord.ProviderMetadata.
 func UnmarshalProviderMetadata(logger slog.Logger, raw json.RawMessage) fantasy.ProviderMetadata {
@@ -163,9 +158,16 @@ type ProjectedToolMessage struct {
 	Content    pqtype.NullRawMessage
 }
 
+// ProjectToolResultMessagesOptions configures ProjectToolResultMessages.
+type ProjectToolResultMessagesOptions struct {
+	// PromoteAttachments emits a leading assistant message (visibility='both')
+	// containing all promoted file attachments from ClientMetadata in call order.
+	PromoteAttachments bool
+}
+
 // ProjectToolResultMessages converts ordered local tool results into
 // chat_messages rows:
-//  1. When includePromotedAttachments is true and any result carries promoted
+//  1. When opts.PromoteAttachments is true and any result carries promoted
 //     file attachments in ClientMetadata, a leading assistant row
 //     (visibility='both') containing those files in call order.
 //  2. Per-call tool rows in call order: when UserResultFromMetadata is
@@ -175,14 +177,14 @@ func ProjectToolResultMessages(
 	ctx context.Context,
 	logger slog.Logger,
 	results []ProjectedToolResultInput,
-	includePromotedAttachments bool,
+	opts ProjectToolResultMessagesOptions,
 ) ([]ProjectedToolMessage, error) {
 	if len(results) == 0 {
 		return nil, nil
 	}
 	out := make([]ProjectedToolMessage, 0, len(results)+1)
 
-	if includePromotedAttachments {
+	if opts.PromoteAttachments {
 		var fileParts []codersdk.ChatMessagePart
 		for _, item := range results {
 			attachments, err := chattool.AttachmentsFromMetadata(item.Content.ClientMetadata)

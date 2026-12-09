@@ -345,7 +345,7 @@ func (s *taskStarter) StartInterrupt(ctx context.Context, input chatWorkerTaskSt
 			// journal owns attachment promotion, so drop file-only buffered
 			// assistant messages to avoid duplicating attachments.
 			filteredPartial := dropFileOnlyAssistantMessages(partialMessages)
-			messages = append(filteredPartial, committedCancels...)
+			messages = append(slices.Clone(filteredPartial), committedCancels...)
 		}
 		finishResult, err := tx.FinishInterruption(chatstate.FinishInterruptionInput{
 			Snapshot:        snapshot,
@@ -975,7 +975,7 @@ func committedPendingLocalToolCancellationMessages(
 		}
 	}
 
-	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, true)
+	projected, err := chatprompt.ProjectToolResultMessages(ctx, logger, projectedInputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
 	if err != nil {
 		return nil, err
 	}

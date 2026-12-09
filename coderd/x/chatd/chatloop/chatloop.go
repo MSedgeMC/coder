@@ -1291,7 +1291,10 @@ func newToolBatch(opts ExecuteLocalToolsOptions, provider, model string) *toolBa
 }
 
 func (b *toolBatch) run(ctx context.Context, localToolCalls []fantasy.ToolCallContent, batchStart time.Time) []toolExecutionResult {
-	executions, _ := b.runWithErr(ctx, localToolCalls, batchStart)
+	executions, err := b.runWithErr(ctx, localToolCalls, batchStart)
+	if err != nil {
+		return nil
+	}
 	return executions
 }
 

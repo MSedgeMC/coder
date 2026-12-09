@@ -109,7 +109,7 @@ func TestProjectToolResultMessagesAttachmentsAndUserResult(t *testing.T) {
 		},
 	}
 
-	rows, err := chatprompt.ProjectToolResultMessages(ctx, logger, inputs, true)
+	rows, err := chatprompt.ProjectToolResultMessages(ctx, logger, inputs, chatprompt.ProjectToolResultMessagesOptions{PromoteAttachments: true})
 	require.NoError(t, err)
 	require.Len(t, rows, 4, "expected promoted assistant file row + attach_file both row + acp user row + acp model row")
 
