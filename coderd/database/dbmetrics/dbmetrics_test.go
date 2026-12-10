@@ -14,6 +14,7 @@ import (
 	"github.com/coder/coder/v2/coderd/database"
 	"github.com/coder/coder/v2/coderd/database/dbmetrics"
 	"github.com/coder/coder/v2/coderd/database/dbtestutil"
+	"github.com/coder/coder/v2/coderd/httpmw"
 	"github.com/coder/coder/v2/testutil"
 )
 
@@ -107,4 +108,73 @@ func TestInTxMetrics(t *testing.T) {
 		require.Contains(t, output.String(), "executions=2")
 		require.Contains(t, output.String(), "id="+id)
 	})
+}
+
+func TestQueryMetricsRouteLabels(t *testing.T) {
+	t.Parallel()
+
+	db, _ := dbtestutil.NewDB(t)
+	reg := prometheus.NewRegistry()
+	db = dbmetrics.NewQueryMetrics(db, testutil.Logger(t), reg)
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	workerCtx := httpmw.WithHTTPRoute(ctx, "chatd/worker", "INTERNAL")
+
+	_, err := db.Ping(workerCtx)
+	require.NoError(t, err)
+
+	count := promhelp.CounterValue(t, reg, "coderd_db_query_counts_total", prometheus.Labels{
+		"route":  "chatd/worker",
+		"method": "INTERNAL",
+		"query":  "Ping",
+	})
+	require.Equal(t, 1, count)
+}
+
+func TestQueryMetricsInTx(t *testing.T) {
+	t.Parallel()
+
+	db, _ := dbtestutil.NewDB(t)
+	reg := prometheus.NewRegistry()
+	db = dbmetrics.NewQueryMetrics(db, testutil.Logger(t), reg)
+
+	ctx := testutil.Context(t, testutil.WaitShort)
+	genCtx := httpmw.WithHTTPRoute(ctx, "chatd/generation", "INTERNAL")
+
+	const txID = "nested_tx_test"
+	err := db.InTx(func(tx database.Store) error {
+		_, err := tx.GetDefaultOrganization(genCtx)
+		if err != nil {
+			return err
+		}
+		// Nested InTx must reuse the active transaction without double-recording
+		// transaction metrics while still recording per-query metrics.
+		return tx.InTx(func(nested database.Store) error {
+			_, err := nested.GetDefaultOrganization(genCtx)
+			return err
+		}, database.DefaultTXOptions().WithID("nested_inner"))
+	}, database.DefaultTXOptions().WithID(txID))
+	require.NoError(t, err)
+
+	count := promhelp.CounterValue(t, reg, "coderd_db_query_counts_total", prometheus.Labels{
+		"route":  "chatd/generation",
+		"method": "INTERNAL",
+		"query":  "GetDefaultOrganization",
+	})
+	require.Equal(t, 2, count)
+
+	txExecCount := promhelp.CounterValue(t, reg, "coderd_db_tx_executions_count", prometheus.Labels{
+		"success": "true",
+		"retries": "0",
+		"tx_id":   txID,
+	})
+	require.Equal(t, 1, txExecCount)
+
+	// Nested InTx must not emit its own transaction metric series.
+	nestedTxMetric := promhelp.MetricValue(t, reg, "coderd_db_tx_executions_count", prometheus.Labels{
+		"success": "true",
+		"retries": "0",
+		"tx_id":   "nested_inner",
+	})
+	require.Nil(t, nestedTxMetric)
 }
